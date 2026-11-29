@@ -26,9 +26,10 @@ Defined in [transport.ts](../src/api/transport.ts), [krakenAuth.ts](../src/api/k
 [client.ts](../src/api/client.ts):
 
 - **Shared in-memory Kraken JWT:** [krakenAuth.ts](../src/api/krakenAuth.ts) deduplicates
-  concurrent `obtainKrakenToken` calls within the active account scope, caches the token in memory
-  only (respecting `exp` with a safety buffer or a bounded fallback TTL), retries once on `401`/`403`
-  or GraphQL auth errors, and clears on account switch, forget, or unmount.
+  concurrent `obtainKrakenToken` calls within the active account scope using a waiter `Set` (so
+  aborting one caller does not cancel sibling callers), caches the token in memory only for a fixed
+  5-minute TTL (`Temporal.Now.instant()`), retries once on `401`/`403` or GraphQL auth errors when
+  using a cached token, and clears on account switch, forget, or unmount.
 - **Parallel initial loading:** `loadDataset` starts REST account discovery and UK bank-holiday
   loading immediately alongside Kraken JWT acquisition, then fetches Saving Sessions and the
   combined `AccountContext` query (profile plus active Home Mini agreements, isolating partial

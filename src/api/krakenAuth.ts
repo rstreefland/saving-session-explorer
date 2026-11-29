@@ -152,13 +152,11 @@ export async function withKrakenToken<T>({
   key,
   tokenProvider,
   signal,
-  invalidateOnAnyError = false,
   run,
 }: {
   key: string;
   tokenProvider?: KrakenTokenProvider;
   signal: AbortSignal;
-  invalidateOnAnyError?: boolean;
   run: (token: string, lease: TokenLease) => Promise<T>;
 }): Promise<T> {
   if (!tokenProvider) {
@@ -177,10 +175,6 @@ export async function withKrakenToken<T>({
       tokenProvider.invalidate(lease.token);
       const fresh = await tokenProvider.getToken(signal);
       return run(fresh.token, fresh);
-    }
-
-    if (lease.fromCache && invalidateOnAnyError) {
-      tokenProvider.invalidate(lease.token);
     }
 
     throw error;

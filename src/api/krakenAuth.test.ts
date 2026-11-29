@@ -160,13 +160,12 @@ describe('withKrakenToken', () => {
     },
   );
 
-  it('does not retry a freshly minted token and invalidates cached tokens on non-auth mutation errors', async () => {
+  it('does not retry a freshly minted token on auth failure', async () => {
     vi.stubGlobal(
       'fetch',
       vi
         .fn()
-        .mockResolvedValueOnce(Response.json({ data: { obtainKrakenToken: { token: 'jwt-1' } } }))
-        .mockResolvedValueOnce(Response.json({ data: { obtainKrakenToken: { token: 'jwt-2' } } })),
+        .mockResolvedValueOnce(Response.json({ data: { obtainKrakenToken: { token: 'jwt-1' } } })),
     );
 
     const provider = createKrakenTokenProvider({ key: 'secret-key' });
@@ -179,31 +178,17 @@ describe('withKrakenToken', () => {
       withKrakenToken({ key: 'secret-key', tokenProvider: provider, signal, run: freshRun }),
     ).rejects.toThrow('could not complete');
     expect(freshRun).toHaveBeenCalledTimes(1);
-
-    const mutationRun = vi
-      .fn<(token: string) => Promise<string>>()
-      .mockRejectedValue(new Error('Slot full'));
-    await expect(
-      withKrakenToken({
-        key: 'secret-key',
-        tokenProvider: provider,
-        signal,
-        invalidateOnAnyError: true,
-        run: mutationRun,
-      }),
-    ).rejects.toThrow('Slot full');
-    expect(mutationRun).toHaveBeenCalledTimes(1);
-
-    expect(await provider.getToken(signal)).toEqual({ token: 'jwt-2', fromCache: false });
+    expect(fetch).toHaveBeenCalledTimes(1);
   });
 });
 
 describe('GraphQL auth error classification', () => {
   it.each([
     [{ extensions: { errorType: 'AUTHORIZATION' } }, true],
-    [{ extensions: { errorCode: 'KT-CT-1135' } }, true],
+    [{ extensions: { errorType: 'AUTHORIZATION', errorCode: null } }, true],
+    [{ extensions: { errorCode: 'KT-CT-1135', code: null } }, true],
     [{ extensions: { code: 'JWT_EXPIRED' } }, true],
-    [{ message: 'Signature has expired' }, true],
+    [{ message: 'Signature has expired', extensions: null }, true],
     [{ extensions: { errorCode: 'OE-1305' }, message: 'Event not found' }, false],
   ])('classifies GraphQL error entry %o as auth=%s', (entry, expected) => {
     expect(hasGraphqlAuthError([entry])).toBe(expected);

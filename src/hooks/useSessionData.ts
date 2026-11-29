@@ -1,4 +1,5 @@
 import { decimal } from '../domain/decimal';
+import { Temporal } from '../domain/time';
 import { useEffect, useRef, useState } from 'react';
 import { skipToken, useQuery, useQueryClient } from '@tanstack/react-query';
 import { fetchHappyHourTokens } from '../api/happyHourTokens';
@@ -17,7 +18,12 @@ interface AccountIdentity {
   tokenProvider: KrakenTokenProvider;
 }
 
-const HOLIDAYS_CACHE_MS = 3_600_000;
+interface CachedBankHolidays {
+  value: Awaited<ReturnType<typeof fetchBankHolidays>>;
+  expiresAt: Temporal.Instant;
+}
+
+const HOLIDAYS_TTL_HOURS = 1;
 
 const queryKey = (request: Request | null) =>
   request
@@ -57,13 +63,6 @@ export function useSessionData(
     [],
   );
 
-  useEffect(() => {
-    client.setQueryDefaults(['bank-holidays'], {
-      staleTime: HOLIDAYS_CACHE_MS,
-      gcTime: HOLIDAYS_CACHE_MS,
-    });
-  }, [client]);
-
   const query = useQuery({
     queryKey: queryKey(request),
     enabled: request !== null,
@@ -79,14 +78,20 @@ export function useSessionData(
             tokenProvider,
             loadHolidays: (holidaySignal) => {
               holidaySignal.throwIfAborted();
-              const cached = client.getQueryData<Awaited<ReturnType<typeof fetchBankHolidays>>>([
-                'bank-holidays',
-              ]);
-              if (cached) return Promise.resolve(cached);
+              const cached = client.getQueryData<CachedBankHolidays>(['bank-holidays']);
+              if (
+                cached &&
+                Temporal.Instant.compare(Temporal.Now.instant(), cached.expiresAt) < 0
+              ) {
+                return Promise.resolve(cached.value);
+              }
 
               return fetchBankHolidays(holidaySignal).then((value) => {
                 if (!holidaySignal.aborted && activeScope.current === requestScope) {
-                  client.setQueryData(['bank-holidays'], value);
+                  client.setQueryData<CachedBankHolidays>(['bank-holidays'], {
+                    value,
+                    expiresAt: Temporal.Now.instant().add({ hours: HOLIDAYS_TTL_HOURS }),
+                  });
                 }
                 return value;
               });

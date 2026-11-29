@@ -149,14 +149,22 @@ export async function fillHomeMiniGaps(options: {
   }
   if (!windows.length) return { readings, unavailable: false };
   try {
+    const queryAuth = (query: string, variables: Record<string, unknown>) =>
+      options.key && options.tokenProvider
+        ? withKrakenToken({
+            key: options.key,
+            tokenProvider: options.tokenProvider,
+            signal,
+            run: (activeToken) => graphql(AUTH, query, variables, signal, activeToken),
+          })
+        : graphql(AUTH, query, variables, signal, options.token);
+
     let agreements: ElectricityAgreement[];
     if (options.agreements) {
       if (options.agreements.status === 'failed') return { readings, unavailable: true };
       agreements = options.agreements.agreements;
     } else {
-      const data = devicesSchema.parse(
-        await graphql(AUTH, DEVICE_QUERY, { account: options.account }, signal, options.token),
-      );
+      const data = devicesSchema.parse(await queryAuth(DEVICE_QUERY, { account: options.account }));
       agreements = data.account.electricityAgreements;
     }
     const ids = new Set(
@@ -176,15 +184,7 @@ export async function fillHomeMiniGaps(options: {
     // (including rate limiting), preserving any successful days and standard data.
     for (const [from, to] of windows.reverse()) {
       const variables = { device, start: instantString(from), end: instantString(to) };
-      const raw =
-        options.key && options.tokenProvider
-          ? await withKrakenToken({
-              key: options.key,
-              tokenProvider: options.tokenProvider,
-              signal,
-              run: (activeToken) => graphql(AUTH, TELEMETRY_QUERY, variables, signal, activeToken),
-            })
-          : await graphql(AUTH, TELEMETRY_QUERY, variables, signal, options.token);
+      const raw = await queryAuth(TELEMETRY_QUERY, variables);
       readings = mergeHomeMini(readings, raw, from, to);
     }
     return { readings, unavailable: false };

@@ -80,30 +80,6 @@ export async function connectedAccount({
     if (pathname === '/v1/graphql/' && request.method() === 'POST') {
       const operation = operationName(route);
 
-      if (operation === 'HomeMiniDevices')
-        return route.fulfill({
-          json: {
-            data: {
-              account: {
-                electricityAgreements: homeMini
-                  ? [
-                      {
-                        meterPoint: {
-                          mpan: '123',
-                          meters: [
-                            {
-                              serialNumber: 'SYNTHETIC',
-                              smartImportElectricityMeter: { deviceId: 'mini-test' },
-                            },
-                          ],
-                        },
-                      },
-                    ]
-                  : [],
-              },
-            },
-          },
-        });
       if (operation === 'HomeMiniReadings')
         return route.fulfill({
           json: {
@@ -123,18 +99,6 @@ export async function connectedAccount({
       if (operation === 'Token') {
         return route.fulfill({
           json: { data: { obtainKrakenToken: { token: 'synthetic-token' } } },
-        });
-      }
-      if (operation === 'AccountProfile') {
-        return route.fulfill({
-          json: {
-            data: {
-              account: {
-                number: 'A-TEST',
-                billingName: 'Example Account Holder With A Longer Name',
-              },
-            },
-          },
         });
       }
       if (operation === 'AccountContext') {

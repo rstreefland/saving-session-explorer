@@ -176,29 +176,6 @@ function setup({
               });
         }
 
-        if (query.includes('HomeMiniDevices'))
-          return response({
-            data: {
-              account: {
-                electricityAgreements: homeMiniTelemetry
-                  ? [
-                      {
-                        meterPoint: {
-                          mpan: '123',
-                          meters: [
-                            {
-                              serialNumber: 'ABC',
-                              smartImportElectricityMeter: { deviceId: 'mini-1' },
-                            },
-                          ],
-                        },
-                      },
-                    ]
-                  : [],
-              },
-            },
-          });
-
         if (query.includes('HomeMiniReadings')) {
           const dayKey = (body.variables?.start ?? '').slice(0, 10);
           return response({
@@ -206,9 +183,7 @@ function setup({
           });
         }
 
-        return profileUnavailable
-          ? response({ errors: [{ message: 'Profile unavailable' }] })
-          : response({ data: { account: { number: 'A-123', billingName: holderName } } });
+        throw new Error(`Unexpected AUTH GraphQL query: ${query}`);
       }
 
       if (url === GRAPHQL && String(init.body).includes('HappyHourTokens'))
@@ -1079,7 +1054,11 @@ it('starts account and holiday fetches before Kraken token auth finishes and iso
   expect(data.accountHolderName).toBe('Test Holder');
 });
 
-it('shares one Kraken token across dataset and Happy Hours token loads and caches bank holidays across range changes', async () => {
+it('shares one Kraken token across dataset and Happy Hours token loads and caches bank holidays for 1 hour', async () => {
+  let now = Temporal.Instant.from('2026-11-29T12:00:00Z');
+  vi.spyOn(Temporal.Now, 'instant').mockImplementation(() => now);
+  vi.spyOn(Temporal.Now, 'plainDateISO').mockReturnValue(Temporal.PlainDate.from('2026-11-29'));
+
   setup({ joinedEvents: demoDataset().sessions });
   const ordinaryFetch = vi.mocked(fetch).getMockImplementation();
   if (!ordinaryFetch) throw new Error('Expected fetch fixture');
@@ -1113,6 +1092,9 @@ it('shares one Kraken token across dataset and Happy Hours token loads and cache
 
   const tab = await screen.findByRole('tab', { name: 'Happy Hours' });
   await waitFor(() => expect(tab).toHaveTextContent('3 tokens'));
+  await waitFor(() =>
+    expect(screen.getByRole('button', { name: 'Refresh results' })).toBeEnabled(),
+  );
   expect(tokenCalls).toBe(1);
   expect(holidayCalls).toBe(1);
   expect(accountContextCalls).toBe(1);
@@ -1120,11 +1102,23 @@ it('shares one Kraken token across dataset and Happy Hours token loads and cache
 
   await userEvent.click(screen.getByRole('button', { name: 'Custom dates' }));
   fireEvent.change(screen.getByLabelText('From'), {
-    target: { value: todayInLondon().subtract({ days: 45 }).toString() },
+    target: { value: '2026-10-15' },
   });
   await userEvent.click(screen.getByRole('button', { name: 'Apply dates' }));
   await waitFor(() => expect(accountContextCalls).toBe(2));
+  await waitFor(() =>
+    expect(screen.getByRole('button', { name: 'Refresh results' })).toBeEnabled(),
+  );
 
   expect(tokenCalls).toBe(1);
   expect(holidayCalls).toBe(1);
+
+  now = now.add({ hours: 1, seconds: 1 });
+  await userEvent.click(screen.getByRole('button', { name: 'Refresh results' }));
+  await waitFor(() => expect(accountContextCalls).toBe(3));
+  await waitFor(() =>
+    expect(screen.getByRole('button', { name: 'Refresh results' })).toBeEnabled(),
+  );
+
+  expect(holidayCalls).toBe(2);
 });

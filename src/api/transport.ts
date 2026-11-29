@@ -16,14 +16,14 @@ const AUTH_ERROR_CODES = new Set([
 ]);
 
 const graphqlErrorEntrySchema = z.object({
-  message: z.string().optional(),
+  message: z.string().nullish(),
   extensions: z
     .object({
-      errorCode: z.string().optional(),
-      errorType: z.string().optional(),
-      code: z.string().optional(),
+      errorCode: z.string().nullish(),
+      errorType: z.string().nullish(),
+      code: z.string().nullish(),
     })
-    .optional(),
+    .nullish(),
 });
 
 const graphqlEnvelopeSchema = z.object({
