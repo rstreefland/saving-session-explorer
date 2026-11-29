@@ -141,28 +141,40 @@ function setup({
         if (query.includes('obtainKrakenToken'))
           return response({ data: { obtainKrakenToken: { token: 'jwt' } } });
 
-        if (query.includes('HomeMiniDevices'))
-          return response({
-            data: {
-              account: {
-                electricityAgreements: homeMiniTelemetry
-                  ? [
+        if (query.includes('AccountContext')) {
+          const agreements = homeMiniTelemetry
+            ? [
+                {
+                  meterPoint: {
+                    mpan: '123',
+                    meters: [
                       {
-                        meterPoint: {
-                          mpan: '123',
-                          meters: [
-                            {
-                              serialNumber: 'ABC',
-                              smartImportElectricityMeter: { deviceId: 'mini-1' },
-                            },
-                          ],
-                        },
+                        serialNumber: 'ABC',
+                        smartImportElectricityMeter: { deviceId: 'mini-1' },
                       },
-                    ]
-                  : [],
-              },
-            },
-          });
+                    ],
+                  },
+                },
+              ]
+            : [];
+
+          return profileUnavailable
+            ? response({
+                data: {
+                  account: { number: null, billingName: null, electricityAgreements: agreements },
+                },
+                errors: [{ path: ['account', 'billingName'], message: 'Profile unavailable' }],
+              })
+            : response({
+                data: {
+                  account: {
+                    number: 'A-123',
+                    billingName: holderName,
+                    electricityAgreements: agreements,
+                  },
+                },
+              });
+        }
 
         if (query.includes('HomeMiniReadings')) {
           const dayKey = (body.variables?.start ?? '').slice(0, 10);
@@ -171,9 +183,7 @@ function setup({
           });
         }
 
-        return profileUnavailable
-          ? response({ errors: [{ message: 'Profile unavailable' }] })
-          : response({ data: { account: { number: 'A-123', billingName: holderName } } });
+        throw new Error(`Unexpected AUTH GraphQL query: ${query}`);
       }
 
       if (url === GRAPHQL && String(init.body).includes('HappyHourTokens'))
@@ -1000,4 +1010,115 @@ it('renders session results while the Happy Hours token request is stalled', asy
 
   finish(Response.json({ data: { savingSessions: { account: { tokenBalance: 4 } } } }));
   await waitFor(() => expect(tab).toHaveTextContent('4 tokens'));
+});
+
+it('starts account and holiday fetches before Kraken token auth finishes and isolates AccountContext partial errors', async () => {
+  setup({ joinedEvents: [] });
+  const ordinaryFetch = vi.mocked(fetch).getMockImplementation();
+  if (!ordinaryFetch) throw new Error('Expected fetch fixture');
+
+  let releaseToken: (res: Response) => void = () => {};
+  const startedBeforeToken: string[] = [];
+
+  vi.mocked(fetch).mockImplementation(async (input, init) => {
+    const url = String(input);
+    const body = String(init?.body ?? '');
+    if (url === AUTH && body.includes('obtainKrakenToken')) {
+      return new Promise<Response>((resolve) => {
+        releaseToken = resolve;
+      });
+    }
+    if (url.includes('accounts/') || url.includes('bank-holidays.json')) {
+      startedBeforeToken.push(url);
+    }
+    if (url === AUTH && body.includes('AccountContext')) {
+      return response({
+        data: {
+          account: {
+            number: 'A-123',
+            billingName: 'Test Holder',
+            electricityAgreements: null,
+          },
+        },
+        errors: [{ path: ['account', 'electricityAgreements'], message: 'Agreements error' }],
+      });
+    }
+    return ordinaryFetch(input, init);
+  });
+
+  const pending = loadDataset(options, signal());
+  await waitFor(() => expect(startedBeforeToken).toHaveLength(2));
+  releaseToken(response({ data: { obtainKrakenToken: { token: 'jwt' } } }));
+
+  const data = await pending;
+  expect(data.accountHolderName).toBe('Test Holder');
+});
+
+it('shares one Kraken token across dataset and Happy Hours token loads and caches bank holidays for 1 hour', async () => {
+  let now = Temporal.Instant.from('2026-11-29T12:00:00Z');
+  vi.spyOn(Temporal.Now, 'instant').mockImplementation(() => now);
+  vi.spyOn(Temporal.Now, 'plainDateISO').mockReturnValue(Temporal.PlainDate.from('2026-11-29'));
+
+  setup({ joinedEvents: demoDataset().sessions });
+  const ordinaryFetch = vi.mocked(fetch).getMockImplementation();
+  if (!ordinaryFetch) throw new Error('Expected fetch fixture');
+
+  let tokenCalls = 0;
+  let holidayCalls = 0;
+  let accountContextCalls = 0;
+  let homeMiniDeviceCalls = 0;
+
+  vi.mocked(fetch).mockImplementation(async (input, init) => {
+    const url = String(input);
+    const body = String(init?.body ?? '');
+    if (url === AUTH && body.includes('obtainKrakenToken')) {
+      tokenCalls = decimal(tokenCalls).plus(1).toNumber();
+    }
+    if (url === AUTH && body.includes('AccountContext')) {
+      accountContextCalls = decimal(accountContextCalls).plus(1).toNumber();
+    }
+    if (url === AUTH && body.includes('HomeMiniDevices')) {
+      homeMiniDeviceCalls = decimal(homeMiniDeviceCalls).plus(1).toNumber();
+    }
+    if (url.includes('bank-holidays.json')) {
+      holidayCalls = decimal(holidayCalls).plus(1).toNumber();
+    }
+    return ordinaryFetch(input, init);
+  });
+
+  localStorage.setItem('session-lens.api-key', 'test-key');
+  localStorage.setItem('session-lens.account-number', 'A-123');
+  render(createElement(App));
+
+  const tab = await screen.findByRole('tab', { name: 'Happy Hours' });
+  await waitFor(() => expect(tab).toHaveTextContent('3 tokens'));
+  await waitFor(() =>
+    expect(screen.getByRole('button', { name: 'Refresh results' })).toBeEnabled(),
+  );
+  expect(tokenCalls).toBe(1);
+  expect(holidayCalls).toBe(1);
+  expect(accountContextCalls).toBe(1);
+  expect(homeMiniDeviceCalls).toBe(0);
+
+  await userEvent.click(screen.getByRole('button', { name: 'Custom dates' }));
+  fireEvent.change(screen.getByLabelText('From'), {
+    target: { value: '2026-10-15' },
+  });
+  await userEvent.click(screen.getByRole('button', { name: 'Apply dates' }));
+  await waitFor(() => expect(accountContextCalls).toBe(2));
+  await waitFor(() =>
+    expect(screen.getByRole('button', { name: 'Refresh results' })).toBeEnabled(),
+  );
+
+  expect(tokenCalls).toBe(1);
+  expect(holidayCalls).toBe(1);
+
+  now = now.add({ hours: 1, seconds: 1 });
+  await userEvent.click(screen.getByRole('button', { name: 'Refresh results' }));
+  await waitFor(() => expect(accountContextCalls).toBe(3));
+  await waitFor(() =>
+    expect(screen.getByRole('button', { name: 'Refresh results' })).toBeEnabled(),
+  );
+
+  expect(holidayCalls).toBe(2);
 });

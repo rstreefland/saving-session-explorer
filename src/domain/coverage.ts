@@ -7,7 +7,7 @@ import {
   addMilliseconds,
   roundHalfHour,
 } from './time';
-import { indexReadings } from './calculate';
+import { indexDatasetReadings, type IndexedDatasetReadings } from './calculate';
 import type { Dataset } from './types';
 
 const HALF_HOUR = 1_800_000;
@@ -23,20 +23,35 @@ export interface ReadingGap {
   homeMiniCount: number;
 }
 
-/** Completed UTC intervals in the selected UK calendar window, including DST days. */
-export function readingCoverage(
-  data: Dataset,
-  from: string,
-  to: string,
-  now = Temporal.Now.instant().epochMilliseconds,
-) {
+export interface ReadingCoverage {
+  expected: number;
+  missing: number;
+  gaps: ReadingGap[];
+}
+
+function buildCoverage({
+  imports,
+  standardImports,
+  exports,
+  from,
+  to,
+  now,
+}: {
+  imports: Map<number, Decimal | null>;
+  standardImports: Map<number, Decimal | null>;
+  exports: Map<number, Decimal | null> | null;
+  from: string;
+  to: string;
+  now: number;
+}): ReadingCoverage {
   const start = midnight(from).epochMilliseconds;
   const rangeEnd = midnight(to).add({ days: 1 }).epochMilliseconds;
   const completed = roundHalfHour(now, 'floor');
   const end = rangeEnd < completed ? rangeEnd : completed;
-  const imports = indexReadings(data.imports);
-  const standardImports = indexReadings(data.imports.filter((r) => r.source !== 'home-mini'));
-  const exports = data.exports === null ? null : indexReadings(data.exports);
+  const presumedMissingCutoff = Temporal.Instant.fromEpochMilliseconds(now).subtract({
+    milliseconds: PRESUMED_MISSING_AFTER,
+  }).epochMilliseconds;
+
   const gaps: (Omit<ReadingGap, 'count' | 'homeMiniCount'> & {
     count: Decimal;
     homeMiniCount: Decimal;
@@ -52,11 +67,7 @@ export function readingCoverage(
     const needsExport = exports !== null && exports.get(t) == null;
     if (!needsImport && !needsExport) continue;
     const status =
-      addMilliseconds(t, HALF_HOUR) <
-      Temporal.Instant.fromEpochMilliseconds(now).subtract({ milliseconds: PRESUMED_MISSING_AFTER })
-        .epochMilliseconds
-        ? 'presumed missing'
-        : 'pending';
+      addMilliseconds(t, HALF_HOUR) < presumedMissingCutoff ? 'presumed missing' : 'pending';
     const homeMiniCount = needsImport && imports.get(t) != null ? 1 : 0;
     const meters =
       needsImport && needsExport ? 'import and export' : needsImport ? 'import' : 'export';
@@ -87,4 +98,37 @@ export function readingCoverage(
       homeMiniCount: gap.homeMiniCount.toNumber(),
     })),
   };
+}
+
+/** Completed UTC intervals in the selected UK calendar window, including DST days. */
+export function readingCoverage(
+  data: Dataset,
+  from: string,
+  to: string,
+  now = Temporal.Now.instant().epochMilliseconds,
+): ReadingCoverage {
+  const { imports, standardImports, exports } = indexDatasetReadings(data);
+  return buildCoverage({ imports, standardImports, exports, from, to, now });
+}
+
+export function readingCoverageViews({
+  data,
+  from,
+  to,
+  indexed,
+  now = Temporal.Now.instant().epochMilliseconds,
+}: {
+  data: Dataset;
+  from: string;
+  to: string;
+  indexed?: IndexedDatasetReadings;
+  now?: number;
+}): { withExports: ReadingCoverage; importOnly: ReadingCoverage } {
+  const { imports, standardImports, exports } = indexed ?? indexDatasetReadings(data);
+  const withExports = buildCoverage({ imports, standardImports, exports, from, to, now });
+  const importOnly =
+    exports === null
+      ? withExports
+      : buildCoverage({ imports, standardImports, exports: null, from, to, now });
+  return { withExports, importOnly };
 }

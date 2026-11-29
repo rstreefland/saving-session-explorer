@@ -1,14 +1,5 @@
 import { decimal, Decimal, positive, total } from './decimal';
-import {
-  Temporal,
-  local,
-  day,
-  milliseconds,
-  iso,
-  referenceTime,
-  alignedHalfHour,
-  elapsedHalfHour,
-} from './time';
+import { Temporal, local, day, iso, referenceTime, alignedHalfHour } from './time';
 import { BASELINE_ISSUES } from './availability';
 import { isHappyHour, reportedShifted } from './session';
 import type { Calculation, Dataset, Reading, Session, Slot } from './types';
@@ -57,9 +48,6 @@ export function referenceAverage(slot: Slot): ReferenceAverage {
   };
 }
 
-const validConsumption = (value: number | string) =>
-  (typeof value === 'string' || Number.isFinite(value)) && decimal(value).gte(0);
-
 export const TOLERANCE = 0.01;
 
 const weekend = (d: Temporal.PlainDate | Temporal.ZonedDateTime) => d.dayOfWeek > 5;
@@ -87,22 +75,80 @@ export function referenceDays(session: Session, excluded: Set<string>, holidays:
   return days;
 }
 
+export interface IndexedDatasetReadings {
+  imports: Map<number, Decimal | null>;
+  standardImports: Map<number, Decimal | null>;
+  exports: Map<number, Decimal | null> | null;
+  miniTimes: Set<number>;
+  hasHalfHourlyReadings: boolean;
+}
+
+function parseReadingEntry(reading: Reading): {
+  start: number;
+  halfHour: boolean;
+  validValue: Decimal | null;
+} {
+  const startInstant = Temporal.Instant.from(reading.interval_start);
+  const start = startInstant.epochMilliseconds;
+  const halfHour = startInstant
+    .add({ minutes: 30 })
+    .equals(Temporal.Instant.from(reading.interval_end));
+
+  const parsed =
+    typeof reading.consumption === 'string' || Number.isFinite(reading.consumption)
+      ? decimal(reading.consumption)
+      : null;
+
+  const valid =
+    parsed !== null &&
+    parsed.gte(0) &&
+    halfHour &&
+    startInstant.equals(
+      startInstant.round({ smallestUnit: 'minute', roundingIncrement: 30, roundingMode: 'floor' }),
+    );
+
+  return { start, halfHour, validValue: valid ? parsed : null };
+}
+
 /** Index UTC intervals; duplicate/conflicting and non-half-hour values are unusable. */
 export function indexReadings(readings: Reading[]) {
   const result = new Map<number, Decimal | null>();
 
-  for (const r of readings) {
-    const start = milliseconds(r.interval_start);
-
-    const valid =
-      validConsumption(r.consumption) &&
-      elapsedHalfHour(r.interval_start, r.interval_end) &&
-      alignedHalfHour(r.interval_start);
-
-    result.set(start, result.has(start) || !valid ? null : decimal(r.consumption));
+  for (const reading of readings) {
+    const { start, validValue } = parseReadingEntry(reading);
+    result.set(start, result.has(start) ? null : validValue);
   }
 
   return result;
+}
+
+export function indexDatasetReadings(
+  data: Pick<Dataset, 'imports' | 'exports'>,
+): IndexedDatasetReadings {
+  const imports = new Map<number, Decimal | null>();
+  const standardImports = new Map<number, Decimal | null>();
+  const miniTimes = new Set<number>();
+  let hasHalfHourlyReadings = false;
+
+  for (const reading of data.imports) {
+    const { start, halfHour, validValue } = parseReadingEntry(reading);
+    if (halfHour) hasHalfHourlyReadings = true;
+    imports.set(start, imports.has(start) ? null : validValue);
+
+    if (reading.source === 'home-mini') {
+      miniTimes.add(start);
+    } else {
+      standardImports.set(start, standardImports.has(start) ? null : validValue);
+    }
+  }
+
+  return {
+    imports,
+    standardImports: miniTimes.size > 0 ? standardImports : imports,
+    exports: data.exports === null ? null : indexReadings(data.exports),
+    miniTimes,
+    hasHalfHourlyReadings,
+  };
 }
 
 function isSupportedSession(session: Session): boolean {
@@ -145,12 +191,8 @@ function comparisonState(
   return deltas.some((delta) => delta.abs().gt(TOLERANCE)) ? 'difference' : 'match';
 }
 
-export function calculateAll(data: Dataset): Calculation[] {
-  const miniTimes = new Set(
-    data.imports.filter((r) => r.source === 'home-mini').map((r) => milliseconds(r.interval_start)),
-  );
-  const imports = indexReadings(data.imports);
-  const exports = data.exports === null ? null : indexReadings(data.exports);
+export function calculateAll(data: Dataset, indexed?: IndexedDatasetReadings): Calculation[] {
+  const { imports, exports, miniTimes } = indexed ?? indexDatasetReadings(data);
 
   const read = (time: number): Decimal | null => {
     const i = imports.get(time);
@@ -188,11 +230,10 @@ export function calculateAll(data: Dataset): Calculation[] {
         time = time.add({ minutes: 30 })
       ) {
         if (miniTimes.has(time.epochMilliseconds)) provisional = true;
+        const slotTime = time.toPlainTime();
+        const unambiguous = referenceTime(time.toPlainDate().toString(), slotTime) !== null;
         const references = days.map((date) => {
-          const target = referenceTime(date, time.toPlainTime());
-
-          const unambiguous =
-            referenceTime(time.toPlainDate().toString(), time.toPlainTime()) !== null;
+          const target = referenceTime(date, slotTime);
 
           if (target === null || !unambiguous) ambiguousClockTime = true;
 

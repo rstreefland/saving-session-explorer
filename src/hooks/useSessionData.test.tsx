@@ -192,3 +192,32 @@ it('refreshes tokens independently and replaces a failed balance with a valid ze
   view.unmount();
   view.client.clear();
 });
+
+it('reuses one tokenProvider within a scope and replaces it when credentials change or are forgotten', async () => {
+  const view = setup(vi.fn<typeof loadDataset>().mockResolvedValue(demoDataset()));
+
+  act(() => view.result.current.connect(options));
+  await waitFor(() => expect(fetchHappyHourTokens).toHaveBeenCalledTimes(1));
+  const firstProvider = vi.mocked(fetchHappyHourTokens).mock.calls[0][0].tokenProvider;
+  expect(firstProvider).toBeDefined();
+
+  act(() => view.result.current.connect(options));
+  await waitFor(() => expect(fetchHappyHourTokens).toHaveBeenCalledTimes(2));
+  expect(vi.mocked(fetchHappyHourTokens).mock.calls[1][0].tokenProvider).toBe(firstProvider);
+
+  act(() => view.result.current.connect({ ...options, account: 'A-OTHER' }));
+  await waitFor(() => expect(fetchHappyHourTokens).toHaveBeenCalledTimes(3));
+  const secondProvider = vi.mocked(fetchHappyHourTokens).mock.calls[2][0].tokenProvider;
+  expect(secondProvider).toBeDefined();
+  expect(secondProvider).not.toBe(firstProvider);
+
+  act(() => view.result.current.reset(true));
+  act(() => view.result.current.connect({ ...options, account: 'A-OTHER' }));
+  await waitFor(() => expect(fetchHappyHourTokens).toHaveBeenCalledTimes(4));
+  const thirdProvider = vi.mocked(fetchHappyHourTokens).mock.calls[3][0].tokenProvider;
+  expect(thirdProvider).toBeDefined();
+  expect(thirdProvider).not.toBe(secondProvider);
+
+  view.unmount();
+  view.client.clear();
+});

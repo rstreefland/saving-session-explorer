@@ -1,7 +1,9 @@
 import { milliseconds } from './time';
 import { expect, it } from 'vitest';
-import { readingCoverage } from './coverage';
+import { indexDatasetReadings } from './calculate';
+import { readingCoverage, readingCoverageViews } from './coverage';
 import { demoDataset } from './demo';
+import type { Dataset } from './types';
 
 it('counts all missing slots and handles both DST transitions', () => {
   const data = { ...demoDataset(), imports: [] };
@@ -127,4 +129,39 @@ it('splits a contiguous gap only at the seven-day status boundary', () => {
       status: 'pending',
     },
   ]);
+});
+
+it('matches separate coverage calls when reusing a single-pass dataset index', () => {
+  const data: Dataset = {
+    ...demoDataset(),
+    imports: [
+      {
+        interval_start: '2026-11-05T00:00:00Z',
+        interval_end: '2026-11-05T00:30:00Z',
+        consumption: 0.4,
+      },
+      {
+        interval_start: '2026-11-05T00:30:00Z',
+        interval_end: '2026-11-05T01:00:00Z',
+        consumption: 0.2,
+        source: 'home-mini',
+      },
+    ],
+    exports: [],
+  };
+  const now = milliseconds('2026-11-05T01:00:00Z');
+  const indexed = indexDatasetReadings(data);
+  const views = readingCoverageViews({
+    data,
+    from: '2026-11-05',
+    to: '2026-11-05',
+    indexed,
+    now,
+  });
+
+  expect(views.withExports).toEqual(readingCoverage(data, '2026-11-05', '2026-11-05', now));
+  expect(views.importOnly).toEqual(
+    readingCoverage({ ...data, exports: null }, '2026-11-05', '2026-11-05', now),
+  );
+  expect(indexed.hasHalfHourlyReadings).toBe(true);
 });

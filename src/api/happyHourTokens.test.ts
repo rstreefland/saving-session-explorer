@@ -1,5 +1,6 @@
 import { expect, it, vi } from 'vitest';
 import { fetchHappyHourTokens } from './happyHourTokens';
+import { createKrakenTokenProvider } from './krakenAuth';
 import { AUTH, GRAPHQL } from './transport';
 
 it.each([0, 1, 1234])(
@@ -60,3 +61,34 @@ it.each([null, undefined, -1, 1.5, '3', true, 9007199254740992])(
     ).rejects.toThrow();
   },
 );
+
+it('reuses a shared Kraken token provider across requests', async () => {
+  const signal = new AbortController().signal;
+  vi.stubGlobal(
+    'fetch',
+    vi
+      .fn()
+      .mockResolvedValueOnce(
+        Response.json({ data: { obtainKrakenToken: { token: 'shared-jwt' } } }),
+      )
+      .mockResolvedValueOnce(
+        Response.json({ data: { savingSessions: { account: { tokenBalance: 4 } } } }),
+      )
+      .mockResolvedValueOnce(
+        Response.json({ data: { savingSessions: { account: { tokenBalance: 2 } } } }),
+      ),
+  );
+
+  const tokenProvider = createKrakenTokenProvider({ key: 'test-key' });
+
+  expect(
+    await fetchHappyHourTokens({ account: 'A-TEST', key: 'test-key', signal, tokenProvider }),
+  ).toBe(4);
+  expect(
+    await fetchHappyHourTokens({ account: 'A-TEST', key: 'test-key', signal, tokenProvider }),
+  ).toBe(2);
+  expect(fetch).toHaveBeenCalledTimes(3);
+  expect(vi.mocked(fetch).mock.calls[0][0]).toBe(AUTH);
+  expect(vi.mocked(fetch).mock.calls[1][0]).toBe(GRAPHQL);
+  expect(vi.mocked(fetch).mock.calls[2][0]).toBe(GRAPHQL);
+});
