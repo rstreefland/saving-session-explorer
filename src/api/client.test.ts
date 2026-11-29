@@ -1291,3 +1291,122 @@ it('reuses a single Kraken token across multi-day Home Mini telemetry in direct 
   expect(tokenCalls).toBe(1);
   expect(result.imports.filter((r) => r.source === 'home-mini')).toHaveLength(2);
 });
+
+it('keeps Home Mini loading when re-applying the active range, cancels on range change or forget, and surfaces partial-failure warnings', async () => {
+  vi.spyOn(Temporal.Now, 'instant').mockReturnValue(Temporal.Instant.from('2026-11-06T12:00:00Z'));
+  vi.spyOn(Temporal.Now, 'plainDateISO').mockReturnValue(Temporal.PlainDate.from('2026-11-06'));
+
+  const data = precisionFixture(true);
+  const missingDay = '2026-11-04';
+  const missingReading = data.imports.find((r) => r.interval_start.startsWith(missingDay))!;
+  const standardWithoutDay = data.imports.filter(
+    (r) => !r.interval_start.startsWith(missingDay) && !r.interval_start.startsWith('2026-11-05'),
+  );
+
+  setup({
+    joinedEvents: data.sessions,
+    meterReadings: { ABC: standardWithoutDay },
+    rewardRate: '80',
+    homeMiniTelemetry: {
+      '2026-11-05': [{ readAt: '2026-11-05T17:00:00Z', consumptionDelta: '100' }],
+      [missingDay]: [{ readAt: missingReading.interval_start, consumptionDelta: '100.5' }],
+    },
+  });
+  const ordinaryFetch = vi.mocked(fetch).getMockImplementation();
+  if (!ordinaryFetch) throw new Error('Expected fetch fixture');
+
+  const homeMiniSignals: (AbortSignal | undefined)[] = [];
+  let releaseFirstHomeMini: ((res: Response) => void) | null = null;
+  let mode: 'stall-first-then-fail-second' | 'stall-forever' = 'stall-first-then-fail-second';
+  let telemetryCallCount = 0;
+
+  vi.mocked(fetch).mockImplementation(async (input, init) => {
+    const url = String(input);
+    const body = String(init?.body ?? '');
+    if (url === AUTH && body.includes('HomeMiniReadings')) {
+      telemetryCallCount = decimal(telemetryCallCount).plus(1).toNumber();
+      const requestSignal = init?.signal ?? undefined;
+      homeMiniSignals.push(requestSignal);
+
+      if (mode === 'stall-forever') {
+        return new Promise<Response>((_resolve, reject) => {
+          requestSignal?.addEventListener('abort', () => reject(new Error('Aborted')), {
+            once: true,
+          });
+        });
+      }
+
+      if (telemetryCallCount === 1) {
+        return new Promise<Response>((resolve, reject) => {
+          releaseFirstHomeMini = resolve;
+          requestSignal?.addEventListener('abort', () => reject(new Error('Aborted')), {
+            once: true,
+          });
+        });
+      }
+
+      return response({ errors: [{ message: 'Rate limited' }] });
+    }
+    return ordinaryFetch(input, init);
+  });
+
+  localStorage.setItem('session-lens.api-key', 'synthetic-key');
+  localStorage.setItem('session-lens.account-number', 'A-123');
+  render(createElement(App));
+
+  expect(
+    await screen.findByText('Checking Octopus Home Mini for recent missing readings…'),
+  ).toBeVisible();
+  expect(homeMiniSignals[0]?.aborted).toBe(false);
+
+  await userEvent.click(screen.getByRole('button', { name: 'Last 30 days' }));
+  expect(homeMiniSignals[0]?.aborted).toBe(false);
+  expect(screen.getByText('Checking Octopus Home Mini for recent missing readings…')).toBeVisible();
+
+  releaseFirstHomeMini!(
+    response({
+      data: {
+        smartMeterTelemetry: [{ readAt: '2026-11-05T17:00:00Z', consumptionDelta: '100' }],
+      },
+    }),
+  );
+
+  await waitFor(() =>
+    expect(
+      screen.queryByText('Checking Octopus Home Mini for recent missing readings…'),
+    ).not.toBeInTheDocument(),
+  );
+  await userEvent.click(screen.getByText('Missing data?'));
+  expect(
+    screen.getByText(
+      'Home Mini fallback could not be loaded completely. Standard meter readings are still used.',
+    ),
+  ).toBeVisible();
+
+  mode = 'stall-forever';
+  await userEvent.click(screen.getByRole('button', { name: 'Custom dates' }));
+  fireEvent.change(screen.getByLabelText('From'), { target: { value: '2026-10-15' } });
+  await userEvent.click(screen.getByRole('button', { name: 'Apply dates' }));
+  expect(
+    await screen.findByText('Checking Octopus Home Mini for recent missing readings…'),
+  ).toBeVisible();
+
+  const customRangeSignal = homeMiniSignals.at(-1);
+  expect(customRangeSignal?.aborted).toBe(false);
+
+  await userEvent.click(screen.getByRole('button', { name: 'Last 30 days' }));
+  await waitFor(() => expect(customRangeSignal?.aborted).toBe(true));
+
+  await userEvent.click(screen.getByRole('button', { name: 'Custom dates' }));
+  fireEvent.change(screen.getByLabelText('From'), { target: { value: '2026-10-12' } });
+  await userEvent.click(screen.getByRole('button', { name: 'Apply dates' }));
+  expect(
+    await screen.findByText('Checking Octopus Home Mini for recent missing readings…'),
+  ).toBeVisible();
+  const forgetSignal = homeMiniSignals.at(-1);
+  expect(forgetSignal?.aborted).toBe(false);
+
+  await userEvent.click(screen.getByRole('button', { name: 'Forget account' }));
+  await waitFor(() => expect(forgetSignal?.aborted).toBe(true));
+  expect(screen.getByText('No account loaded')).toBeVisible();
+});

@@ -172,10 +172,7 @@ export function useSessionData(
   }, [base, homeMini.data]);
 
   const homeMiniPendingRange: HomeMiniPendingRange | null =
-    request !== null &&
-    homeMiniJob !== null &&
-    !homeMini.isError &&
-    (homeMini.isPending || homeMini.isFetching)
+    request !== null && homeMiniJob !== null && !homeMini.isError && homeMini.isFetching
       ? homeMiniJob.range
       : null;
 
@@ -243,10 +240,10 @@ export function useSessionData(
   }
 
   function changeRange(from: string, to: string) {
-    if (request) {
-      void client.cancelQueries({ queryKey: ['home-mini'] });
-      setRequest({ ...request, options: { ...request.options, from, to } });
-    }
+    if (!request || (request.options.from === from && request.options.to === to)) return;
+
+    void client.cancelQueries({ queryKey: ['home-mini'] });
+    setRequest({ ...request, options: { ...request.options, from, to } });
   }
 
   return {

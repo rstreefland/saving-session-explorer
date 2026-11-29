@@ -208,7 +208,7 @@ function SessionLens({ load }: AppProps) {
           {demo && <div className="notice demo">Demo account (sample data).</div>}
           {data && (
             <>
-              {!hasHalfHourlyReadings && !homeMiniPendingRange && (
+              {!hasHalfHourlyReadings && !homeMiniPendingRange && (demo || !remote.busy) && (
                 <div className="notice">
                   <h3>Half-hourly readings are needed</h3>
                   <p>

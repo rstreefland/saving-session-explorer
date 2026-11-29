@@ -123,7 +123,13 @@ function parseHomeMiniCandidates(raw: unknown, start: number, end: number): Read
 }
 
 /** Never replace an existing meter row, even an invalid or conflicting one. */
-export function appendHomeMiniReadings(standard: Reading[], fallback: Reading[]): Reading[] {
+export function appendHomeMiniReadings({
+  standard,
+  fallback,
+}: {
+  standard: Reading[];
+  fallback: Reading[];
+}): Reading[] {
   if (fallback.length === 0) return standard;
 
   const occupied = new Set(standard.map((r) => milliseconds(r.interval_start)));
@@ -132,7 +138,7 @@ export function appendHomeMiniReadings(standard: Reading[], fallback: Reading[])
 }
 
 export function applyHomeMiniResult(dataset: Dataset, result: HomeMiniTelemetryResult): Dataset {
-  const imports = appendHomeMiniReadings(dataset.imports, result.readings);
+  const imports = appendHomeMiniReadings({ standard: dataset.imports, fallback: result.readings });
   const addWarning = result.unavailable && !dataset.warnings.includes(HOME_MINI_WARNING);
 
   if (imports === dataset.imports && !addWarning) return dataset;
@@ -151,7 +157,10 @@ export function mergeHomeMini(
   start: number,
   end: number,
 ): Reading[] {
-  return appendHomeMiniReadings(readings, parseHomeMiniCandidates(raw, start, end));
+  return appendHomeMiniReadings({
+    standard: readings,
+    fallback: parseHomeMiniCandidates(raw, start, end),
+  });
 }
 
 function missingHomeMiniWindows({
@@ -260,7 +269,7 @@ function queryHomeMiniAuth({
   tokenProvider?: KrakenTokenProvider;
   signal: AbortSignal;
 }) {
-  return key && tokenProvider
+  return key && (tokenProvider || !token)
     ? withKrakenToken({
         key,
         tokenProvider,
@@ -381,7 +390,7 @@ export async function fillHomeMiniGaps(options: {
   });
 
   return {
-    readings: appendHomeMiniReadings(options.readings, result.readings),
+    readings: appendHomeMiniReadings({ standard: options.readings, fallback: result.readings }),
     unavailable: result.unavailable,
   };
 }
