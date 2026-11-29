@@ -11,12 +11,16 @@ import { numericSchema } from './numericSchema';
 import { z } from 'zod';
 import { withKrakenToken, type KrakenTokenProvider } from './krakenAuth';
 import { AUTH, graphql } from './transport';
-import type { Reading } from '../domain/types';
+import type { Dataset, Reading } from '../domain/types';
 
 // Configure before constructing schemas: this module loads before client.ts.
 z.config({ jitless: true });
 
 const HALF_HOUR = 1_800_000;
+
+export const HOME_MINI_WARNING =
+  'Home Mini fallback could not be loaded completely. Standard meter readings are still used.';
+
 export const DEVICE_QUERY = `query HomeMiniDevices($account: String!) {
   account(accountNumber: $account) {
     electricityAgreements(active: true) {
@@ -50,6 +54,27 @@ export type ElectricityAgreement = z.infer<typeof electricityAgreementsSchema>[n
 export type HomeMiniAgreements =
   { status: 'ready'; agreements: ElectricityAgreement[] } | { status: 'failed' };
 
+export type HomeMiniWindow = readonly [number, number];
+
+export interface HomeMiniPendingRange {
+  readonly start: number;
+  readonly end: number;
+}
+
+export interface HomeMiniJob {
+  readonly deviceId: string;
+  readonly windows: readonly HomeMiniWindow[];
+  readonly range: HomeMiniPendingRange;
+}
+
+export type HomeMiniPlan =
+  { status: 'none' } | { status: 'failed' } | { status: 'ready'; job: HomeMiniJob };
+
+export interface HomeMiniTelemetryResult {
+  readings: Reading[];
+  unavailable: boolean;
+}
+
 const devicesSchema = z.object({
   account: z.object({
     electricityAgreements: electricityAgreementsSchema,
@@ -64,14 +89,7 @@ const telemetrySchema = z.object({
   ),
 });
 
-/** Never replace an existing meter row, even an invalid or conflicting one. */
-export function mergeHomeMini(
-  readings: Reading[],
-  raw: unknown,
-  start: number,
-  end: number,
-): Reading[] {
-  const occupied = new Set(readings.map((r) => milliseconds(r.interval_start)));
+function parseHomeMiniCandidates(raw: unknown, start: number, end: number): Reading[] {
   const telemetry = telemetrySchema.parse(raw).smartMeterTelemetry;
   const counts = new Map<number, Decimal>();
   // Count raw timestamps before discarding unusable values: an invalid duplicate
@@ -80,7 +98,7 @@ export function mergeHomeMini(
     const time = milliseconds(row.readAt);
     counts.set(time, decimal(counts.get(time) ?? 0).plus(1));
   }
-  const candidates: Reading[] = telemetry.flatMap<Reading>((row) => {
+  return telemetry.flatMap<Reading>((row) => {
     const time = milliseconds(row.readAt);
     const parsed = numericSchema.safeParse(
       typeof row.consumptionDelta === 'string' ? row.consumptionDelta.trim() : row.consumptionDelta,
@@ -102,7 +120,202 @@ export function mergeHomeMini(
         ]
       : [];
   });
-  return [...readings, ...candidates.filter((r) => !occupied.has(milliseconds(r.interval_start)))];
+}
+
+/** Never replace an existing meter row, even an invalid or conflicting one. */
+export function appendHomeMiniReadings({
+  standard,
+  fallback,
+}: {
+  standard: Reading[];
+  fallback: Reading[];
+}): Reading[] {
+  if (fallback.length === 0) return standard;
+
+  const occupied = new Set(standard.map((r) => milliseconds(r.interval_start)));
+  const additions = fallback.filter((r) => !occupied.has(milliseconds(r.interval_start)));
+  return additions.length === 0 ? standard : [...standard, ...additions];
+}
+
+export function applyHomeMiniResult(dataset: Dataset, result: HomeMiniTelemetryResult): Dataset {
+  const imports = appendHomeMiniReadings({ standard: dataset.imports, fallback: result.readings });
+  const addWarning = result.unavailable && !dataset.warnings.includes(HOME_MINI_WARNING);
+
+  if (imports === dataset.imports && !addWarning) return dataset;
+
+  return {
+    ...dataset,
+    imports,
+    warnings: addWarning ? [...dataset.warnings, HOME_MINI_WARNING] : dataset.warnings,
+  };
+}
+
+/** Never replace an existing meter row, even an invalid or conflicting one. */
+export function mergeHomeMini(
+  readings: Reading[],
+  raw: unknown,
+  start: number,
+  end: number,
+): Reading[] {
+  return appendHomeMiniReadings({
+    standard: readings,
+    fallback: parseHomeMiniCandidates(raw, start, end),
+  });
+}
+
+function missingHomeMiniWindows({
+  from,
+  to,
+  readings,
+  now = Temporal.Now.instant().epochMilliseconds,
+}: {
+  from: string;
+  to: string;
+  readings: Reading[];
+  now?: number;
+}): HomeMiniWindow[] {
+  // Stay inside the rolling 30-day retention boundary, including during requests.
+  const oldest = Temporal.Instant.fromEpochMilliseconds(now).subtract({
+    hours: 696,
+  }).epochMilliseconds;
+  const fromTime = milliseconds(from);
+  const toTime = milliseconds(to);
+  const start = roundHalfHour(fromTime > oldest ? fromTime : oldest, 'ceil');
+  const end = roundHalfHour(toTime < now ? toTime : now, 'floor');
+  const occupied = new Set(readings.map((r) => milliseconds(r.interval_start)));
+  const windows: HomeMiniWindow[] = [];
+
+  for (
+    let day = Temporal.Instant.fromEpochMilliseconds(start).toZonedDateTimeISO('UTC').startOfDay();
+    day.epochMilliseconds < end;
+    day = day.add({ days: 1 })
+  ) {
+    const windowStart = start > day.epochMilliseconds ? start : day.epochMilliseconds;
+    const nextDay = day.add({ days: 1 }).epochMilliseconds;
+    const windowEnd = end < nextDay ? end : nextDay;
+    for (let time = windowStart; time < windowEnd; time = addMilliseconds(time, HALF_HOUR)) {
+      if (!occupied.has(time)) {
+        windows.push([windowStart, windowEnd]);
+        break;
+      }
+    }
+  }
+
+  return windows;
+}
+
+export function planHomeMiniFallback({
+  agreements,
+  mpan,
+  serial,
+  from,
+  to,
+  readings,
+  now,
+}: {
+  agreements: HomeMiniAgreements;
+  mpan: string;
+  serial: string;
+  from: string;
+  to: string;
+  readings: Reading[];
+  now?: number;
+}): HomeMiniPlan {
+  const ascendingWindows = missingHomeMiniWindows({ from, to, readings, now });
+  if (ascendingWindows.length === 0) return { status: 'none' };
+  if (agreements.status === 'failed') return { status: 'failed' };
+
+  const ids = new Set(
+    agreements.agreements.flatMap((a) =>
+      a.meterPoint.mpan === mpan
+        ? a.meterPoint.meters
+            .filter((m) => m.serialNumber === serial)
+            .flatMap((m) =>
+              m.smartImportElectricityMeter ? [m.smartImportElectricityMeter.deviceId] : [],
+            )
+        : [],
+    ),
+  );
+  if (ids.size !== 1) return { status: 'none' };
+
+  const deviceId = [...ids][0];
+  const range: HomeMiniPendingRange = {
+    start: ascendingWindows[0][0],
+    end: ascendingWindows[decimal(ascendingWindows.length).minus(1).toNumber()][1],
+  };
+
+  return {
+    status: 'ready',
+    job: {
+      deviceId,
+      windows: [...ascendingWindows].reverse(),
+      range,
+    },
+  };
+}
+
+function queryHomeMiniAuth({
+  query,
+  variables,
+  token,
+  key,
+  tokenProvider,
+  signal,
+}: {
+  query: string;
+  variables: Record<string, unknown>;
+  token?: string;
+  key?: string;
+  tokenProvider?: KrakenTokenProvider;
+  signal: AbortSignal;
+}) {
+  return key && (tokenProvider || !token)
+    ? withKrakenToken({
+        key,
+        tokenProvider,
+        signal,
+        run: (activeToken) => graphql(AUTH, query, variables, signal, activeToken),
+      })
+    : graphql(AUTH, query, variables, signal, token);
+}
+
+export async function fetchHomeMiniTelemetry({
+  deviceId,
+  windows,
+  token,
+  key,
+  tokenProvider,
+  signal,
+}: {
+  deviceId: string;
+  windows: readonly HomeMiniWindow[];
+  token?: string;
+  key?: string;
+  tokenProvider?: KrakenTokenProvider;
+  signal: AbortSignal;
+}): Promise<HomeMiniTelemetryResult> {
+  const readings: Reading[] = [];
+
+  try {
+    // Daily requests work where larger telemetry ranges can fail. Stop on failure
+    // (including rate limiting), preserving any successful days and standard data.
+    for (const [from, to] of windows) {
+      const raw = await queryHomeMiniAuth({
+        query: TELEMETRY_QUERY,
+        variables: { device: deviceId, start: instantString(from), end: instantString(to) },
+        token,
+        key,
+        tokenProvider,
+        signal,
+      });
+      readings.push(...parseHomeMiniCandidates(raw, from, to));
+    }
+
+    return { readings, unavailable: false };
+  } catch (error) {
+    if (signal.aborted) throw error;
+    return { readings, unavailable: true };
+  }
 }
 
 export async function fillHomeMiniGaps(options: {
@@ -120,76 +333,64 @@ export async function fillHomeMiniGaps(options: {
   now?: number;
 }): Promise<{ readings: Reading[]; unavailable: boolean }> {
   const { signal } = options;
-  const now = options.now ?? Temporal.Now.instant().epochMilliseconds;
-  // Stay inside the rolling 30-day retention boundary, including during requests.
-  const oldest = Temporal.Instant.fromEpochMilliseconds(now).subtract({
-    hours: 696,
-  }).epochMilliseconds;
-  const fromTime = milliseconds(options.from);
-  const toTime = milliseconds(options.to);
-  const start = roundHalfHour(fromTime > oldest ? fromTime : oldest, 'ceil');
-  const end = roundHalfHour(toTime < now ? toTime : now, 'floor');
-  let readings = options.readings;
-  const occupied = new Set(readings.map((r) => milliseconds(r.interval_start)));
-  const windows: [number, number][] = [];
-  for (
-    let day = Temporal.Instant.fromEpochMilliseconds(start).toZonedDateTimeISO('UTC').startOfDay();
-    day.epochMilliseconds < end;
-    day = day.add({ days: 1 })
-  ) {
-    const from = start > day.epochMilliseconds ? start : day.epochMilliseconds,
-      nextDay = day.add({ days: 1 }).epochMilliseconds,
-      to = end < nextDay ? end : nextDay;
-    for (let time = from; time < to; time = addMilliseconds(time, HALF_HOUR)) {
-      if (!occupied.has(time)) {
-        windows.push([from, to]);
-        break;
-      }
-    }
-  }
-  if (!windows.length) return { readings, unavailable: false };
-  try {
-    const queryAuth = (query: string, variables: Record<string, unknown>) =>
-      options.key && options.tokenProvider
-        ? withKrakenToken({
-            key: options.key,
-            tokenProvider: options.tokenProvider,
-            signal,
-            run: (activeToken) => graphql(AUTH, query, variables, signal, activeToken),
-          })
-        : graphql(AUTH, query, variables, signal, options.token);
 
-    let agreements: ElectricityAgreement[];
-    if (options.agreements) {
-      if (options.agreements.status === 'failed') return { readings, unavailable: true };
-      agreements = options.agreements.agreements;
-    } else {
-      const data = devicesSchema.parse(await queryAuth(DEVICE_QUERY, { account: options.account }));
-      agreements = data.account.electricityAgreements;
-    }
-    const ids = new Set(
-      agreements.flatMap((a) =>
-        a.meterPoint.mpan === options.mpan
-          ? a.meterPoint.meters
-              .filter((m) => m.serialNumber === options.serial)
-              .flatMap((m) =>
-                m.smartImportElectricityMeter ? [m.smartImportElectricityMeter.deviceId] : [],
-              )
-          : [],
-      ),
-    );
-    if (ids.size !== 1) return { readings, unavailable: false };
-    const device = [...ids][0];
-    // Daily requests work where larger telemetry ranges can fail. Stop on failure
-    // (including rate limiting), preserving any successful days and standard data.
-    for (const [from, to] of windows.reverse()) {
-      const variables = { device, start: instantString(from), end: instantString(to) };
-      const raw = await queryAuth(TELEMETRY_QUERY, variables);
-      readings = mergeHomeMini(readings, raw, from, to);
-    }
-    return { readings, unavailable: false };
-  } catch (error) {
-    if (signal.aborted) throw error;
-    return { readings, unavailable: true };
+  if (
+    missingHomeMiniWindows({
+      from: options.from,
+      to: options.to,
+      readings: options.readings,
+      now: options.now,
+    }).length === 0
+  ) {
+    return { readings: options.readings, unavailable: false };
   }
+
+  let agreements: HomeMiniAgreements;
+  if (options.agreements) {
+    agreements = options.agreements;
+  } else {
+    try {
+      const data = devicesSchema.parse(
+        await queryHomeMiniAuth({
+          query: DEVICE_QUERY,
+          variables: { account: options.account },
+          token: options.token,
+          key: options.key,
+          tokenProvider: options.tokenProvider,
+          signal,
+        }),
+      );
+      agreements = { status: 'ready', agreements: data.account.electricityAgreements };
+    } catch (error) {
+      if (signal.aborted) throw error;
+      return { readings: options.readings, unavailable: true };
+    }
+  }
+
+  const plan = planHomeMiniFallback({
+    agreements,
+    mpan: options.mpan,
+    serial: options.serial,
+    from: options.from,
+    to: options.to,
+    readings: options.readings,
+    now: options.now,
+  });
+
+  if (plan.status === 'none') return { readings: options.readings, unavailable: false };
+  if (plan.status === 'failed') return { readings: options.readings, unavailable: true };
+
+  const result = await fetchHomeMiniTelemetry({
+    deviceId: plan.job.deviceId,
+    windows: plan.job.windows,
+    token: options.token,
+    key: options.key,
+    tokenProvider: options.tokenProvider,
+    signal,
+  });
+
+  return {
+    readings: appendHomeMiniReadings({ standard: options.readings, fallback: result.readings }),
+    unavailable: result.unavailable,
+  };
 }

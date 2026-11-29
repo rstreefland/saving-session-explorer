@@ -67,14 +67,19 @@ Defined in `selectMeter` and `loadDataset` in [client.ts](../src/api/client.ts):
 
 ## Home Mini fallback
 
-Defined in [homeMini.ts](../src/api/homeMini.ts):
+Defined in [homeMini.ts](../src/api/homeMini.ts) and [useSessionData.ts](../src/hooks/useSessionData.ts):
 
-- Runs only when standard import readings have missing half-hours inside a rolling **29-day
-  (696-hour)** window up to the latest completed half-hour.
+- Planned synchronously once standard import readings and `AccountContext` finish, running only when
+  standard import readings have missing half-hours inside a rolling **29-day (696-hour)** window up
+  to the latest completed half-hour.
 - Resolves `deviceId` strictly by matching both `mpan` and selected import `serial`, proceeding
   only when exactly one unique device ID matches.
-- Fetches missing UTC days sequentially (newest first). On error or rate limit, it stops and keeps
-  any days already fetched, recording a non-blocking warning. Standard rows are never overwritten.
+- In the app, standard-meter results render immediately while Home Mini telemetry runs in a
+  dependent account-scoped query (`['home-mini', scope, region, from, to, revision]`), fetching
+  missing UTC days sequentially (newest first). On error or rate limit, it stops and keeps any days
+  already fetched, recording a non-blocking warning. Standard rows are never overwritten, and
+  refreshing, changing ranges, switching accounts, or forgetting cancels in-flight telemetry so
+  fresh standard readings replace previous fallbacks.
 
 ## Happy Hours token balance
 
