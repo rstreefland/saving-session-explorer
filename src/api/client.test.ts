@@ -191,6 +191,18 @@ function setup({
           ? response({ errors: [{ message: 'Token balance unavailable' }] })
           : response({ data: { savingSessions: { account: { tokenBalance } } } });
 
+      if (url === GRAPHQL && String(init.body).includes('HappyHourSlots'))
+        return tokenFailure
+          ? response({ errors: [{ message: 'Slots unavailable' }] })
+          : response({
+              data: {
+                savingSessions: {
+                  events: [],
+                  account: { tokenBalance, joinedEvents: [] },
+                },
+              },
+            });
+
       if (url === GRAPHQL)
         return response({
           data: {
@@ -1409,4 +1421,126 @@ it('keeps Home Mini loading when re-applying the active range, cancels on range 
   await userEvent.click(screen.getByRole('button', { name: 'Forget account' }));
   await waitFor(() => expect(forgetSignal?.aborted).toBe(true));
   expect(screen.getByText('No account loaded')).toBeVisible();
+});
+
+it('lazy-loads Happy Hour slots on tab click, reuses the cached JWT, and books and cancels cleanly', async () => {
+  vi.spyOn(Temporal.Now, 'instant').mockReturnValue(Temporal.Instant.from('2026-12-04T12:00:00Z'));
+  vi.spyOn(Temporal.Now, 'plainDateISO').mockReturnValue(Temporal.PlainDate.from('2026-12-04'));
+  setup({ joinedEvents: demoDataset().sessions });
+  const ordinaryFetch = vi.mocked(fetch).getMockImplementation();
+  if (!ordinaryFetch) throw new Error('Expected fetch fixture');
+
+  let balance = 3;
+  let tokenCalls = 0;
+  let slotsCalls = 0;
+  const booked = new Set<number>([301]);
+  const happyEvents = [
+    {
+      id: 301,
+      code: 'WHH_301',
+      startAt: '2026-12-05T13:00:00Z',
+      endAt: '2026-12-05T14:00:00Z',
+      status: 'UPCOMING',
+      eventType: 'WEEKEND_HAPPY_HOUR',
+      tokenCost: 2,
+      capacityStatus: 'AVAILABLE',
+    },
+    {
+      id: 302,
+      code: 'WHH_302',
+      startAt: '2026-12-05T14:00:00Z',
+      endAt: '2026-12-05T15:00:00Z',
+      status: 'UPCOMING',
+      eventType: 'WEEKEND_HAPPY_HOUR',
+      tokenCost: 2,
+      capacityStatus: 'LOW',
+    },
+  ];
+
+  vi.mocked(fetch).mockImplementation(async (input, init) => {
+    const body = String(init?.body ?? '');
+    if (input === AUTH && body.includes('obtainKrakenToken')) {
+      tokenCalls = decimal(tokenCalls).plus(1).toNumber();
+      return response({ data: { obtainKrakenToken: { token: 'shared-jwt' } } });
+    }
+    if (input === GRAPHQL && body.includes('HappyHourTokens')) {
+      return response({
+        data: { savingSessions: { account: { tokenBalance: balance } } },
+      });
+    }
+    if (input === GRAPHQL && body.includes('HappyHourSlots')) {
+      slotsCalls = decimal(slotsCalls).plus(1).toNumber();
+      return response({
+        data: {
+          savingSessions: {
+            events: happyEvents,
+            account: {
+              tokenBalance: balance,
+              joinedEvents: [...booked].map((eventId) => ({ eventId })),
+            },
+          },
+        },
+      });
+    }
+    if (input === GRAPHQL && body.includes('mutation BookHappyHour')) {
+      booked.add(302);
+      balance = decimal(balance).minus(2).toNumber();
+      return response({
+        data: {
+          bookSavingSessionsWeekendHappyHourEvent: {
+            bookedEvent: {
+              eventId: 302,
+              startAt: '2026-12-05T14:00:00Z',
+              endAt: '2026-12-05T15:00:00Z',
+              eventType: 'WEEKEND_HAPPY_HOUR',
+            },
+          },
+        },
+      });
+    }
+    if (input === GRAPHQL && body.includes('mutation CancelHappyHour')) {
+      booked.delete(301);
+      balance = decimal(balance).plus(2).toNumber();
+      return response({
+        data: {
+          cancelSavingSessionsWeekendHappyHourBooking: {
+            accountNumber: 'A-123',
+          },
+        },
+      });
+    }
+    return ordinaryFetch(input, init);
+  });
+
+  localStorage.setItem('session-lens.api-key', 'test-key');
+  localStorage.setItem('session-lens.account-number', 'A-123');
+  render(createElement(App));
+
+  const u = userEvent.setup();
+  const tab = await screen.findByRole('tab', { name: 'Happy Hours' });
+  await waitFor(() => expect(tab).toHaveTextContent('3 tokens'));
+  expect(slotsCalls).toBe(0);
+
+  await u.click(tab);
+
+  const booking = screen.getByRole('region', { name: 'Weekend Happy Hours booking' });
+  const bookButton = await within(booking).findByRole('button', {
+    name: 'Book 5 Dec 2026, 2:00pm – 3:00pm',
+  });
+  expect(slotsCalls).toBe(1);
+
+  await u.click(bookButton);
+  await waitFor(() => expect(tab).toHaveTextContent('1 token'));
+  expect(within(booking).getByRole('status')).toHaveTextContent(
+    'Booked 5 Dec 2026, 2:00pm – 3:00pm.',
+  );
+
+  await u.click(
+    within(booking).getByRole('button', { name: 'Cancel 5 Dec 2026, 1:00pm – 2:00pm' }),
+  );
+  await waitFor(() => expect(tab).toHaveTextContent('3 tokens'));
+  expect(within(booking).getByRole('status')).toHaveTextContent(
+    'Cancelled 5 Dec 2026, 1:00pm – 2:00pm.',
+  );
+  expect(tokenCalls).toBe(1);
 });

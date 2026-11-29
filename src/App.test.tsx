@@ -1,4 +1,9 @@
-import { fetchHappyHourTokens } from './api/happyHourTokens';
+import {
+  bookHappyHour,
+  cancelHappyHour,
+  fetchHappyHourSlots,
+  fetchHappyHourTokens,
+} from './api/happyHours';
 import { Temporal, todayInLondon, formatDate } from './domain/time';
 import { act, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
@@ -7,10 +12,18 @@ import { StrictMode } from 'react';
 import App from './App';
 import { demoDataset } from './domain/demo';
 
-vi.mock('./api/happyHourTokens', () => ({ fetchHappyHourTokens: vi.fn() }));
+vi.mock('./api/happyHours', () => ({
+  fetchHappyHourTokens: vi.fn(),
+  fetchHappyHourSlots: vi.fn(),
+  bookHappyHour: vi.fn(),
+  cancelHappyHour: vi.fn(),
+}));
 
 beforeEach(() => {
   vi.mocked(fetchHappyHourTokens).mockReset().mockResolvedValue(3);
+  vi.mocked(fetchHappyHourSlots).mockReset().mockResolvedValue({ tokenBalance: 3, slots: [] });
+  vi.mocked(bookHappyHour).mockReset().mockResolvedValue(undefined);
+  vi.mocked(cancelHappyHour).mockReset().mockResolvedValue(undefined);
 });
 
 const loadDataset = vi.fn<typeof import('./api/client').loadDataset>();
@@ -132,6 +145,16 @@ describe('Session history', () => {
     expect(
       within(screen.getByRole('region', { name: 'Session overview' })).getByText('8p'),
     ).toBeInTheDocument();
+
+    const booking = screen.getByRole('region', { name: 'Weekend Happy Hours booking' });
+    expect(within(booking).getByText('3 tokens available')).toBeInTheDocument();
+    const firstDaySlots = within(booking).getAllByRole('list')[0];
+    await u.click(within(firstDaySlots).getByRole('button', { name: /Book .*, 2:00pm – 3:00pm/ }));
+    expect(within(booking).getByText('1 token available')).toBeInTheDocument();
+    await u.click(
+      within(firstDaySlots).getByRole('button', { name: /Cancel .*, 1:00pm – 2:00pm/ }),
+    );
+    expect(within(booking).getByText('3 tokens available')).toBeInTheDocument();
   });
 
   it('persists a key, loads an account and forgets its results', async () => {

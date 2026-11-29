@@ -9,6 +9,7 @@ import '@fontsource/dm-sans/latin-700.css';
 import './styles/theme.css';
 import './style.css';
 import './styles/sessionHistory.css';
+import './styles/happyHourBooking.css';
 import './styles/connection.css';
 
 const root = document.getElementById('root');

@@ -1,0 +1,242 @@
+/* Inline Weekend Happy Hours booking strip inside the Happy Hours tab. */
+
+.happy-hours-booking {
+  margin-bottom: 18px;
+  padding: 20px;
+  border: 1px solid var(--line);
+  border-radius: var(--radius);
+  background: var(--paper);
+  font-size: var(--results-primary-size);
+}
+
+.happy-hours-booking-head {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: space-between;
+  align-items: flex-start;
+  gap: 8px 14px;
+  margin-bottom: 14px;
+}
+
+.happy-hours-booking-head h3 {
+  margin: 0;
+  font-size: var(--results-primary-size);
+  line-height: 1.5;
+}
+
+.happy-hours-booking-note {
+  margin: 3px 0 0;
+  font-size: var(--results-secondary-size);
+  color: var(--muted);
+  line-height: 1.5;
+}
+
+.happy-hour-balance {
+  display: inline-flex;
+  align-items: center;
+  padding: 4px 10px;
+  border-radius: 7px;
+  background: var(--accent-soft);
+  color: var(--ink);
+  font-size: var(--results-secondary-size);
+  font-weight: 600;
+}
+
+.happy-hours-feedback {
+  margin: 0 0 14px;
+  padding: 10px 12px;
+  border-radius: var(--radius-small);
+  font-size: var(--results-secondary-size);
+  line-height: 1.5;
+  color: var(--ink);
+}
+
+.happy-hours-feedback-success {
+  background: var(--positive-surface);
+  border: 1px solid var(--positive);
+}
+
+.happy-hours-feedback-error {
+  background: var(--negative-surface);
+  border: 1px solid var(--negative);
+}
+
+.happy-hours-booking-state {
+  margin: 0;
+  font-size: var(--results-secondary-size);
+  color: var(--muted);
+}
+
+.happy-hour-day-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(260px, 1fr));
+  gap: 14px;
+}
+
+.happy-hour-day {
+  min-width: 0;
+}
+
+.happy-hour-day-heading {
+  margin: 0 0 8px;
+  padding-bottom: 6px;
+  border-bottom: 1px solid var(--line);
+  font-size: var(--results-secondary-size);
+  font-weight: 600;
+  color: var(--muted);
+}
+
+.happy-hour-slots {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.happy-hour-slot {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  padding: 11px 12px;
+  border: 1px solid var(--line);
+  border-radius: var(--radius-small);
+  background: var(--surface);
+}
+
+.happy-hour-slot-booked {
+  border-color: var(--positive);
+  background: var(--paper);
+}
+
+.happy-hour-slot-info {
+  min-width: 0;
+  flex: 1 1 130px;
+}
+
+.happy-hour-slot-time {
+  display: block;
+  font-size: var(--results-primary-size);
+  font-weight: 400;
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+}
+
+.happy-hour-slot-meta {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+  margin-top: 4px;
+  font-size: var(--results-secondary-size);
+  color: var(--muted);
+}
+
+.happy-hour-badge {
+  display: inline-flex;
+  align-items: center;
+  padding: 1px 6px;
+  border-radius: 6px;
+  font-size: var(--results-secondary-size);
+  font-weight: 400;
+  line-height: 1.4;
+}
+
+.happy-hour-badge-booked {
+  background: var(--positive-surface);
+  color: var(--positive);
+  border: 1px solid var(--positive);
+}
+
+.happy-hour-badge-low {
+  background: var(--paper);
+  color: var(--warning);
+  border: 1px solid var(--warning);
+}
+
+.happy-hour-badge-available {
+  background: var(--paper);
+  color: var(--muted);
+  border: 1px solid var(--line);
+}
+
+.happy-hour-badge-full {
+  background: var(--surface-strong);
+  color: var(--muted);
+}
+
+.happy-hour-slot button {
+  flex-shrink: 0;
+  min-height: 44px;
+  padding: 8px 14px;
+  font-size: var(--results-primary-size);
+  white-space: nowrap;
+}
+
+.happy-hour-cancel {
+  background: var(--negative-surface);
+  border-color: var(--negative);
+  color: var(--negative);
+}
+
+.happy-hour-cancel:hover:not(:disabled) {
+  background: var(--negative);
+  border-color: var(--negative);
+  color: var(--primary-contrast);
+}
+
+.happy-hour-day-switcher {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 3px;
+  padding: 3px;
+  margin-bottom: 12px;
+  border: 1px solid var(--line);
+  border-radius: 11px;
+  background: var(--surface);
+}
+
+.happy-hour-day-switcher button {
+  flex: 1 1 auto;
+  min-width: 110px;
+  min-height: 44px;
+  padding: 8px 6px;
+  border: 0;
+  border-radius: 8px;
+  background: transparent;
+  color: var(--muted);
+  font-size: var(--results-secondary-size);
+  flex-wrap: wrap;
+  gap: 2px 4px;
+}
+
+.happy-hour-day-switcher button[aria-pressed='true'] {
+  background: var(--paper);
+  color: var(--ink);
+  box-shadow: 0 1px 4px #30264012;
+}
+
+.happy-hour-day-booked {
+  font-weight: 400;
+  color: var(--positive);
+}
+
+@media (max-width: 600px) {
+  .happy-hours-booking {
+    padding: 16px;
+  }
+
+  .happy-hour-day-grid {
+    grid-template-columns: minmax(0, 1fr);
+  }
+
+  .happy-hour-slot {
+    flex-wrap: wrap;
+  }
+
+  .happy-hour-slot-time {
+    white-space: normal;
+  }
+}

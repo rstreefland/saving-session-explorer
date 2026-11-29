@@ -160,12 +160,13 @@ describe('withKrakenToken', () => {
     },
   );
 
-  it('does not retry a freshly minted token on auth failure', async () => {
+  it('does not retry a freshly minted token and invalidates cached tokens on non-auth mutation errors', async () => {
     vi.stubGlobal(
       'fetch',
       vi
         .fn()
-        .mockResolvedValueOnce(Response.json({ data: { obtainKrakenToken: { token: 'jwt-1' } } })),
+        .mockResolvedValueOnce(Response.json({ data: { obtainKrakenToken: { token: 'jwt-1' } } }))
+        .mockResolvedValueOnce(Response.json({ data: { obtainKrakenToken: { token: 'jwt-2' } } })),
     );
 
     const provider = createKrakenTokenProvider({ key: 'secret-key' });
@@ -178,7 +179,22 @@ describe('withKrakenToken', () => {
       withKrakenToken({ key: 'secret-key', tokenProvider: provider, signal, run: freshRun }),
     ).rejects.toThrow('could not complete');
     expect(freshRun).toHaveBeenCalledTimes(1);
-    expect(fetch).toHaveBeenCalledTimes(1);
+
+    const mutationRun = vi
+      .fn<(token: string) => Promise<string>>()
+      .mockRejectedValue(new Error('Slot full'));
+    await expect(
+      withKrakenToken({
+        key: 'secret-key',
+        tokenProvider: provider,
+        signal,
+        invalidateOnAnyError: true,
+        run: mutationRun,
+      }),
+    ).rejects.toThrow('Slot full');
+    expect(mutationRun).toHaveBeenCalledTimes(1);
+
+    expect(await provider.getToken(signal)).toEqual({ token: 'jwt-2', fromCache: false });
   });
 });
 

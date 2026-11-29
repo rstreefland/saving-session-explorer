@@ -8,6 +8,7 @@ import '@fontsource/dm-sans/latin-700.css';
 import '../../src/styles/theme.css';
 import '../../src/style.css';
 import '../../src/styles/sessionHistory.css';
+import '../../src/styles/happyHourBooking.css';
 import '../../src/styles/connection.css';
 
 beforeEach(async () => {

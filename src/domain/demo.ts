@@ -1,4 +1,5 @@
 import { decimal } from './decimal';
+import type { HappyHoursState } from './happyHours';
 import { addMilliseconds, Temporal, todayInLondon, midnight, iso, milliseconds, day } from './time';
 import type { Dataset, Session, Reading } from './types';
 
@@ -116,4 +117,69 @@ export function demoDataset(allTypes = false): Dataset {
   fixtures.set(cacheKey, structuredClone(dataset));
 
   return dataset;
+}
+
+export function demoHappyHours(): HappyHoursState {
+  const today = todayInLondon();
+  const daysUntilSaturday =
+    today.dayOfWeek < 6
+      ? decimal(6).minus(today.dayOfWeek).toNumber()
+      : today.dayOfWeek === 6
+        ? 7
+        : 6;
+  const saturday = midnight(today.add({ days: daysUntilSaturday }).toString());
+  const sunday = midnight(
+    today.add({ days: decimal(daysUntilSaturday).plus(1).toNumber() }).toString(),
+  );
+
+  return {
+    tokenBalance: 3,
+    slots: [
+      {
+        eventId: 201,
+        code: 'DEMO_WHH_SAT_13',
+        startAt: iso(saturday.with({ hour: 13 })),
+        endAt: iso(saturday.with({ hour: 14 })),
+        tokenCost: 2,
+        capacityStatus: 'AVAILABLE',
+        booked: true,
+      },
+      {
+        eventId: 202,
+        code: 'DEMO_WHH_SAT_14',
+        startAt: iso(saturday.with({ hour: 14 })),
+        endAt: iso(saturday.with({ hour: 15 })),
+        tokenCost: 2,
+        capacityStatus: 'LOW',
+        booked: false,
+      },
+      {
+        eventId: 203,
+        code: 'DEMO_WHH_SAT_15',
+        startAt: iso(saturday.with({ hour: 15 })),
+        endAt: iso(saturday.with({ hour: 16 })),
+        tokenCost: 2,
+        capacityStatus: 'FULL',
+        booked: false,
+      },
+      {
+        eventId: 204,
+        code: 'DEMO_WHH_SUN_13',
+        startAt: iso(sunday.with({ hour: 13 })),
+        endAt: iso(sunday.with({ hour: 14 })),
+        tokenCost: 2,
+        capacityStatus: 'AVAILABLE',
+        booked: false,
+      },
+      {
+        eventId: 205,
+        code: 'DEMO_WHH_SUN_14',
+        startAt: iso(sunday.with({ hour: 14 })),
+        endAt: iso(sunday.with({ hour: 15 })),
+        tokenCost: 3,
+        capacityStatus: 'AVAILABLE',
+        booked: false,
+      },
+    ],
+  };
 }

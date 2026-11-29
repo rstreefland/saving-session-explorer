@@ -1,5 +1,12 @@
 import { decimal } from './domain/decimal';
-import { Temporal, day, clockTime, formatDate, todayInLondon } from './domain/time';
+import {
+  Temporal,
+  day,
+  clockTime,
+  formatDate,
+  formatTimeRange,
+  todayInLondon,
+} from './domain/time';
 import { useEffect, useMemo, useState } from 'react';
 import { QueryClientProvider } from '@tanstack/react-query';
 import { Activity, Moon, Sun } from 'lucide-react';
@@ -10,7 +17,8 @@ import { sessionTotals } from './domain/totals';
 import { calculateAll, indexDatasetReadings } from './domain/calculate';
 import { last30Days, validRange, type Preset } from './domain/dateRange';
 import { readingCoverageViews } from './domain/coverage';
-import { demoDataset } from './domain/demo';
+import { demoDataset, demoHappyHours } from './domain/demo';
+import { isPastBookingCutoff, type HappyHourSlot, type HappyHoursState } from './domain/happyHours';
 import type { Dataset } from './domain/types';
 import { LoadingState } from './components/LoadingState';
 import { ConnectionForm } from './components/ConnectionForm';
@@ -20,7 +28,7 @@ import { MeterDataNotes } from './components/MeterDataNotes';
 import { PublicIntro } from './components/PublicIntro';
 import { Methodology } from './components/Methodology';
 import type { SessionType } from './domain/session';
-import { useSessionData } from './hooks/useSessionData';
+import { useSessionData, type BookingFeedback } from './hooks/useSessionData';
 import { readAccount, readKey } from './domain/storage';
 import { applyThemePreference, readThemePreference, saveThemePreference } from './theme';
 
@@ -66,17 +74,23 @@ function SessionLens({ load }: AppProps) {
   const [range, setRange] = useState(() => last30Days());
   const [selected, setSelected] = useState<Preset | 'custom'>('30d');
   const [demo, setDemo] = useState<Dataset | null>(null);
+  const [demoBookings, setDemoBookings] = useState<HappyHoursState | null>(null);
+  const [demoFeedback, setDemoFeedback] = useState<BookingFeedback | null>(null);
   const [validationError, setValidationError] = useState('');
   const [type, setType] = useState<SessionType>('TURN_DOWN');
 
-  const remote = useSessionData(load, () => {
-    const key = readKey().trim();
-    const account = readAccount().trim();
+  const remote = useSessionData(
+    load,
+    () => {
+      const key = readKey().trim();
+      const account = readAccount().trim();
 
-    return key && /^A-[A-Za-z0-9]+$/.test(account)
-      ? { key, account, region: 'auto', ...range }
-      : null;
-  });
+      return key && /^A-[A-Za-z0-9]+$/.test(account)
+        ? { key, account, region: 'auto', ...range }
+        : null;
+    },
+    type === 'WEEKEND_HAPPY_HOUR',
+  );
 
   const data = demo ?? remote.data;
   const { from, to } = range;
@@ -119,6 +133,8 @@ function SessionLens({ load }: AppProps) {
     [results, type, from, to],
   );
 
+  const totals = useMemo(() => sessionTotals(visible), [visible]);
+
   const warnings = data ? (type !== 'WEEKEND_HAPPY_HOUR' ? dataWarnings(data) : data.warnings) : [];
   const homeMiniPendingRange = demo ? null : remote.homeMiniPendingRange;
   const error = validationError || remote.error;
@@ -126,7 +142,50 @@ function SessionLens({ load }: AppProps) {
   function reset(forget = false) {
     remote.reset(forget);
     setDemo(null);
+    setDemoBookings(null);
+    setDemoFeedback(null);
     setValidationError('');
+  }
+
+  function updateDemoSlot({ slot, action }: { slot: HappyHourSlot; action: 'book' | 'cancel' }) {
+    if (!demoBookings) return;
+    if (isPastBookingCutoff({ startAt: slot.startAt })) {
+      setDemoFeedback({
+        kind: 'error',
+        message: 'Booking and cancellation close 5 minutes before the session starts.',
+      });
+      return;
+    }
+
+    const target = demoBookings.slots.find((item) => item.eventId === slot.eventId);
+    if (!target || target.tokenCost === null) return;
+
+    if (action === 'book') {
+      if (target.booked || target.capacityStatus === 'FULL') return;
+      if (decimal(demoBookings.tokenBalance).lt(target.tokenCost)) return;
+
+      setDemoBookings({
+        tokenBalance: decimal(demoBookings.tokenBalance).minus(target.tokenCost).toNumber(),
+        slots: demoBookings.slots.map((item) =>
+          item.eventId === slot.eventId ? { ...item, booked: true } : item,
+        ),
+      });
+    } else {
+      if (!target.booked) return;
+
+      setDemoBookings({
+        tokenBalance: decimal(demoBookings.tokenBalance).plus(target.tokenCost).toNumber(),
+        slots: demoBookings.slots.map((item) =>
+          item.eventId === slot.eventId ? { ...item, booked: false } : item,
+        ),
+      });
+    }
+
+    const summary = `${formatDate(slot.startAt)}, ${formatTimeRange(slot.startAt, slot.endAt)}`;
+    setDemoFeedback({
+      kind: 'success',
+      message: action === 'book' ? `Booked ${summary}.` : `Cancelled ${summary}.`,
+    });
   }
 
   function changeRange(nextFrom: string, nextTo: string, preset: Preset | 'custom') {
@@ -143,6 +202,8 @@ function SessionLens({ load }: AppProps) {
 
   function connect(key: string, account: string) {
     setDemo(null);
+    setDemoBookings(null);
+    setDemoFeedback(null);
     setValidationError('');
 
     const nextRange = selected === '30d' ? last30Days() : range;
@@ -182,6 +243,7 @@ function SessionLens({ load }: AppProps) {
           onDemo={() => {
             reset();
             setDemo(demoDataset(true));
+            setDemoBookings(demoHappyHours());
             setRange({
               from: todayInLondon().subtract({ days: 30 }).toString(),
               to: todayInLondon().toString(),
@@ -220,9 +282,35 @@ function SessionLens({ load }: AppProps) {
               )}
               <SessionHistory
                 results={visible}
-                totals={sessionTotals(visible)}
-                happyHourTokens={demo ? 3 : remote.happyHourTokens}
+                totals={totals}
+                happyHourTokens={demo ? (demoBookings?.tokenBalance ?? 3) : remote.happyHourTokens}
                 happyHourTokensLoading={!demo && remote.happyHourTokensLoading}
+                happyHourBooking={
+                  demo
+                    ? {
+                        slots: demoBookings?.slots ?? [],
+                        loading: false,
+                        error: false,
+                        tokenBalance: demoBookings?.tokenBalance ?? 3,
+                        tokensLoading: false,
+                        pending: null,
+                        feedback: demoFeedback,
+                        demo: true,
+                        onBook: (slot) => updateDemoSlot({ slot, action: 'book' }),
+                        onCancel: (slot) => updateDemoSlot({ slot, action: 'cancel' }),
+                      }
+                    : {
+                        slots: remote.happyHourSlots,
+                        loading: remote.happyHourSlotsLoading,
+                        error: remote.happyHourSlotsError,
+                        tokenBalance: remote.happyHourTokens,
+                        tokensLoading: remote.happyHourTokensLoading,
+                        pending: remote.bookingPending,
+                        feedback: remote.bookingFeedback,
+                        onBook: (slot) => void remote.bookHappyHourSlot(slot),
+                        onCancel: (slot) => void remote.cancelHappyHourSlot(slot),
+                      }
+                }
                 type={type}
                 onTypeChange={setType}
               />
