@@ -20,7 +20,15 @@ import {
 } from '../domain/time';
 import { numericSchema } from './numericSchema';
 import { z } from 'zod';
-import { electricityAgreementsSchema, fillHomeMiniGaps, type HomeMiniAgreements } from './homeMini';
+import {
+  HOME_MINI_WARNING,
+  applyHomeMiniResult,
+  electricityAgreementsSchema,
+  fetchHomeMiniTelemetry,
+  planHomeMiniFallback,
+  type HomeMiniAgreements,
+  type HomeMiniJob,
+} from './homeMini';
 import { isAuthFailure, withKrakenToken, type KrakenTokenProvider } from './krakenAuth';
 import { inferHolidayRegion } from '../domain/region';
 import type { BaselineIssue, Dataset, Reading } from '../domain/types';
@@ -365,11 +373,16 @@ async function optionalDependency<T>(
   }
 }
 
-export async function loadDataset(
+export interface BaseDatasetResult {
+  dataset: Dataset;
+  homeMiniJob: HomeMiniJob | null;
+}
+
+async function loadBaseWithToken(
   options: LoadOptions,
   signal: AbortSignal,
   deps?: LoadDependencies,
-): Promise<Dataset> {
+): Promise<BaseDatasetResult & { token: string }> {
   const { key, account, from, to, region } = options;
 
   const stageController = new AbortController();
@@ -524,18 +537,13 @@ export async function loadDataset(
     }, signal),
   ]);
 
-  const homeMini = await fillHomeMiniGaps({
-    account,
-    token,
-    key,
-    tokenProvider: deps?.tokenProvider,
+  const homeMiniPlan = planHomeMiniFallback({
+    agreements: accountContext.homeMiniAgreements,
     mpan,
     serial: importMeter.serial,
     from: historyStart,
     to: end.toInstant().toString(),
     readings: importMeter.readings,
-    agreements: accountContext.homeMiniAgreements,
-    signal,
   });
 
   if (!linkedExport.available) baselineIssues.push('exports');
@@ -560,35 +568,65 @@ export async function loadDataset(
   const profile = accountContext.profile;
 
   return {
-    sessions: data.account.joinedEvents
-      .filter(
-        (s) =>
-          milliseconds(s.startAt) >= start.epochMilliseconds &&
-          milliseconds(s.startAt) < end.epochMilliseconds,
-      )
-      .map((session) => ({
-        ...session,
-        rewardPerKwhInOctoPoints: eventRates.get(session.eventId) ?? null,
-      })),
-    eventDays: [...eventDays],
-    imports: homeMini.readings,
-    exports: linkedExport.available ? (linkedExport.value?.readings ?? null) : [],
-    holidays: holidays ?? [],
-    baselineIssues,
-    warnings: homeMini.unavailable
-      ? [
-          'Home Mini fallback could not be loaded completely. Standard meter readings are still used.',
-        ]
-      : [],
-    fetchedAt: Temporal.Now.instant().toString(),
-    mpan,
-    accountNumber: profile?.number?.trim() || account,
-    accountHolderName: profile?.billingName?.trim() || null,
-    meterSerials: {
-      import: importMeter.serial,
-      export: linkedExport.available ? (linkedExport.value?.serial ?? null) : null,
+    dataset: {
+      sessions: data.account.joinedEvents
+        .filter(
+          (s) =>
+            milliseconds(s.startAt) >= start.epochMilliseconds &&
+            milliseconds(s.startAt) < end.epochMilliseconds,
+        )
+        .map((session) => ({
+          ...session,
+          rewardPerKwhInOctoPoints: eventRates.get(session.eventId) ?? null,
+        })),
+      eventDays: [...eventDays],
+      imports: importMeter.readings,
+      exports: linkedExport.available ? (linkedExport.value?.readings ?? null) : [],
+      holidays: holidays ?? [],
+      baselineIssues,
+      warnings: homeMiniPlan.status === 'failed' ? [HOME_MINI_WARNING] : [],
+      fetchedAt: Temporal.Now.instant().toString(),
+      mpan,
+      accountNumber: profile?.number?.trim() || account,
+      accountHolderName: profile?.billingName?.trim() || null,
+      meterSerials: {
+        import: importMeter.serial,
+        export: linkedExport.available ? (linkedExport.value?.serial ?? null) : null,
+      },
+      holidayRegion: selectedRegion ?? undefined,
+      holidayRegionSource: region === 'auto' ? 'Octopus grid supply point' : 'Manual override',
     },
-    holidayRegion: selectedRegion ?? undefined,
-    holidayRegionSource: region === 'auto' ? 'Octopus grid supply point' : 'Manual override',
+    homeMiniJob: homeMiniPlan.status === 'ready' ? homeMiniPlan.job : null,
+    token,
   };
+}
+
+export async function loadBaseDataset(
+  options: LoadOptions,
+  signal: AbortSignal,
+  deps?: LoadDependencies,
+): Promise<BaseDatasetResult> {
+  const { dataset, homeMiniJob } = await loadBaseWithToken(options, signal, deps);
+  return { dataset, homeMiniJob };
+}
+
+export async function loadDataset(
+  options: LoadOptions,
+  signal: AbortSignal,
+  deps?: LoadDependencies,
+): Promise<Dataset> {
+  const { dataset, homeMiniJob, token } = await loadBaseWithToken(options, signal, deps);
+
+  if (!homeMiniJob) return dataset;
+
+  const homeMini = await fetchHomeMiniTelemetry({
+    deviceId: homeMiniJob.deviceId,
+    windows: homeMiniJob.windows,
+    token,
+    key: options.key,
+    tokenProvider: deps?.tokenProvider,
+    signal,
+  });
+
+  return applyHomeMiniResult(dataset, homeMini);
 }

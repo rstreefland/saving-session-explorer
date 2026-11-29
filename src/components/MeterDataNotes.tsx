@@ -1,12 +1,15 @@
+import type { HomeMiniPendingRange } from '../api/homeMini';
 import type { readingCoverage } from '../domain/coverage';
-import { clockTime, formatDate } from '../domain/time';
+import { clockTime, formatDate, milliseconds } from '../domain/time';
 
 export function MeterDataNotes({
   coverage,
   warnings,
+  homeMiniPendingRange = null,
 }: {
   coverage: ReturnType<typeof readingCoverage> | null;
   warnings: string[];
+  homeMiniPendingRange?: HomeMiniPendingRange | null;
 }) {
   if (!coverage?.gaps.length && !warnings.length) return null;
   const showMeter = coverage?.gaps.some((gap) => gap.meters !== 'import');
@@ -40,27 +43,37 @@ export function MeterDataNotes({
               </tr>
             </thead>
             <tbody>
-              {coverage.gaps.map((gap) => (
-                <tr key={gap.start}>
-                  <td>
-                    <time dateTime={gap.start}>{date(gap.start)}</time>
-                  </td>
-                  <td>
-                    <time dateTime={gap.end}>{date(gap.end)}</time>
-                  </td>
-                  {showMeter && <td>{gap.meters}</td>}
-                  <td>{gap.status === 'pending' ? 'Pending' : 'Presumed missing'}</td>
-                  <td>
-                    {gap.homeMiniCount === 0
-                      ? 'No'
-                      : gap.meters !== 'import'
-                        ? 'Partial (import only)'
-                        : gap.homeMiniCount === gap.count
-                          ? 'Yes'
-                          : 'Partial'}
-                  </td>
-                </tr>
-              ))}
+              {coverage.gaps.map((gap) => {
+                const checkingHomeMini =
+                  homeMiniPendingRange !== null &&
+                  gap.meters !== 'export' &&
+                  milliseconds(gap.end) > homeMiniPendingRange.start &&
+                  milliseconds(gap.start) < homeMiniPendingRange.end;
+
+                return (
+                  <tr key={gap.start}>
+                    <td>
+                      <time dateTime={gap.start}>{date(gap.start)}</time>
+                    </td>
+                    <td>
+                      <time dateTime={gap.end}>{date(gap.end)}</time>
+                    </td>
+                    {showMeter && <td>{gap.meters}</td>}
+                    <td>{gap.status === 'pending' ? 'Pending' : 'Presumed missing'}</td>
+                    <td>
+                      {checkingHomeMini
+                        ? 'Checking…'
+                        : gap.homeMiniCount === 0
+                          ? 'No'
+                          : gap.meters !== 'import'
+                            ? 'Partial (import only)'
+                            : gap.homeMiniCount === gap.count
+                              ? 'Yes'
+                              : 'Partial'}
+                    </td>
+                  </tr>
+                );
+              })}
             </tbody>
           </table>
         </>

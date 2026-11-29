@@ -898,7 +898,7 @@ it('fills a missing baseline day from Home Mini telemetry and marks it provision
   const references = screen.getByRole('table', { name: 'Readings used for baseline' });
   const rows = within(references).getAllByRole('row');
   expect(within(rows[1]).getByText('4 Nov 2026')).toBeVisible();
-  expect(within(rows[1]).getByText('0.101')).toBeVisible();
+  expect(await within(rows[1]).findByText('0.101')).toBeVisible();
   expect(within(rows[1]).getByRole('button', { name: 'Provisional reading' })).toBeVisible();
   expect(within(rows[2]).queryByRole('button', { name: 'Provisional reading' })).toBeNull();
   expect(
@@ -1121,4 +1121,173 @@ it('shares one Kraken token across dataset and Happy Hours token loads and cache
   );
 
   expect(holidayCalls).toBe(2);
+});
+
+it('renders standard results while Home Mini telemetry is stalled, merges when ready, and replaces fallbacks on refresh', async () => {
+  vi.spyOn(Temporal.Now, 'instant').mockReturnValue(Temporal.Instant.from('2026-11-06T12:00:00Z'));
+  vi.spyOn(Temporal.Now, 'plainDateISO').mockReturnValue(Temporal.PlainDate.from('2026-11-06'));
+
+  const data = precisionFixture(true);
+  const missingDay = '2026-11-04';
+  const missingReading = data.imports.find((r) => r.interval_start.startsWith(missingDay))!;
+  const standardWithoutDay = data.imports.filter((r) => !r.interval_start.startsWith(missingDay));
+  let standardReadings = standardWithoutDay;
+
+  setup({
+    joinedEvents: data.sessions,
+    meterReadings: { ABC: standardWithoutDay },
+    rewardRate: '80',
+    homeMiniTelemetry: {
+      [missingDay]: [{ readAt: missingReading.interval_start, consumptionDelta: '100.5' }],
+    },
+  });
+  const ordinaryFetch = vi.mocked(fetch).getMockImplementation();
+  if (!ordinaryFetch) throw new Error('Expected fetch fixture');
+
+  let releaseHomeMini: ((res: Response) => void) | null = null;
+  let stalledSignal: AbortSignal | undefined;
+  let stallNextHomeMini = true;
+
+  vi.mocked(fetch).mockImplementation(async (input, init) => {
+    const url = String(input);
+    const body = String(init?.body ?? '');
+    if (url.includes('/consumption/')) {
+      return response({ results: standardReadings, next: null });
+    }
+    if (url === AUTH && body.includes('HomeMiniReadings') && stallNextHomeMini) {
+      stalledSignal = init?.signal ?? undefined;
+      return new Promise<Response>((resolve, reject) => {
+        releaseHomeMini = resolve;
+        stalledSignal?.addEventListener('abort', () => reject(new Error('Aborted')), {
+          once: true,
+        });
+      });
+    }
+    return ordinaryFetch(input, init);
+  });
+
+  localStorage.setItem('session-lens.api-key', 'synthetic-key');
+  localStorage.setItem('session-lens.account-number', 'A-123');
+  render(createElement(App));
+
+  expect(
+    await screen.findByRole('table', { name: 'Power down session history' }),
+  ).toBeInTheDocument();
+  expect(screen.getByRole('button', { name: 'Refresh results' })).toBeEnabled();
+  expect(screen.getByRole('status')).toHaveTextContent(
+    'Checking Octopus Home Mini for recent missing readings…',
+  );
+  expect(screen.queryByRole('button', { name: 'Provisional reading' })).toBeNull();
+
+  await userEvent.click(screen.getByText('Missing data?'));
+  expect(screen.getAllByRole('cell', { name: 'Checking…' }).length).toBeGreaterThan(0);
+
+  stallNextHomeMini = false;
+  releaseHomeMini!(
+    response({
+      data: {
+        smartMeterTelemetry: [{ readAt: missingReading.interval_start, consumptionDelta: '100.5' }],
+      },
+    }),
+  );
+
+  await waitFor(() => expect(screen.queryByRole('status')).not.toBeInTheDocument());
+  expect(screen.getAllByRole('button', { name: 'Provisional reading' }).length).toBeGreaterThan(0);
+
+  standardReadings = data.imports;
+  await userEvent.click(screen.getByRole('button', { name: 'Refresh results' }));
+  await waitFor(() =>
+    expect(screen.getByRole('button', { name: 'Refresh results' })).toBeEnabled(),
+  );
+  await waitFor(() =>
+    expect(screen.queryByRole('button', { name: 'Provisional reading' })).toBeNull(),
+  );
+});
+
+it('cancels in-flight Home Mini telemetry on refresh and suppresses the empty-meter banner while Home Mini loads', async () => {
+  vi.spyOn(Temporal.Now, 'instant').mockReturnValue(Temporal.Instant.from('2026-11-06T12:00:00Z'));
+  vi.spyOn(Temporal.Now, 'plainDateISO').mockReturnValue(Temporal.PlainDate.from('2026-11-06'));
+
+  const data = precisionFixture(true);
+  setup({
+    joinedEvents: data.sessions,
+    meterReadings: { ABC: [] },
+    rewardRate: '80',
+    homeMiniTelemetry: {
+      '2026-11-05': [{ readAt: '2026-11-05T17:00:00Z', consumptionDelta: '100' }],
+    },
+  });
+  const ordinaryFetch = vi.mocked(fetch).getMockImplementation();
+  if (!ordinaryFetch) throw new Error('Expected fetch fixture');
+
+  let firstHomeMiniSignal: AbortSignal | undefined;
+  let stallHomeMini = true;
+
+  vi.mocked(fetch).mockImplementation(async (input, init) => {
+    const url = String(input);
+    const body = String(init?.body ?? '');
+    if (url === AUTH && body.includes('HomeMiniReadings') && stallHomeMini) {
+      firstHomeMiniSignal = init?.signal ?? undefined;
+      return new Promise<Response>((_resolve, reject) => {
+        firstHomeMiniSignal?.addEventListener('abort', () => reject(new Error('Aborted')), {
+          once: true,
+        });
+      });
+    }
+    return ordinaryFetch(input, init);
+  });
+
+  localStorage.setItem('session-lens.api-key', 'synthetic-key');
+  localStorage.setItem('session-lens.account-number', 'A-123');
+  render(createElement(App));
+
+  expect(
+    await screen.findByText('Checking Octopus Home Mini for recent missing readings…'),
+  ).toBeVisible();
+  expect(screen.getByRole('status')).toHaveTextContent(
+    'Checking Octopus Home Mini for recent missing readings…',
+  );
+  expect(screen.queryByText('Half-hourly readings are needed')).not.toBeInTheDocument();
+
+  stallHomeMini = false;
+  await userEvent.click(screen.getByRole('button', { name: 'Refresh results' }));
+  await waitFor(() => expect(firstHomeMiniSignal?.aborted).toBe(true));
+  await waitFor(() => expect(screen.queryByRole('status')).not.toBeInTheDocument());
+  expect(screen.queryByText('Half-hourly readings are needed')).not.toBeInTheDocument();
+});
+
+it('reuses a single Kraken token across multi-day Home Mini telemetry in direct loadDataset calls', async () => {
+  vi.spyOn(Temporal.Now, 'instant').mockReturnValue(Temporal.Instant.from('2026-11-06T12:00:00Z'));
+  vi.spyOn(Temporal.Now, 'plainDateISO').mockReturnValue(Temporal.PlainDate.from('2026-11-06'));
+
+  setup({
+    joinedEvents: [],
+    meterReadings: { ABC: [] },
+    homeMiniTelemetry: {
+      '2026-11-05': [{ readAt: '2026-11-05T00:00:00Z', consumptionDelta: '100' }],
+      '2026-11-04': [{ readAt: '2026-11-04T00:00:00Z', consumptionDelta: '200' }],
+    },
+  });
+  const ordinaryFetch = vi.mocked(fetch).getMockImplementation();
+  if (!ordinaryFetch) throw new Error('Expected fetch fixture');
+
+  let tokenCalls = 0;
+  let telemetryCalls = 0;
+
+  vi.mocked(fetch).mockImplementation(async (input, init) => {
+    const url = String(input);
+    const body = String(init?.body ?? '');
+    if (url === AUTH && body.includes('obtainKrakenToken')) {
+      tokenCalls = decimal(tokenCalls).plus(1).toNumber();
+    }
+    if (url === AUTH && body.includes('HomeMiniReadings')) {
+      telemetryCalls = decimal(telemetryCalls).plus(1).toNumber();
+    }
+    return ordinaryFetch(input, init);
+  });
+
+  const result = await loadDataset({ ...options, from: '2026-11-04', to: '2026-11-05' }, signal());
+  expect(telemetryCalls).toBeGreaterThan(1);
+  expect(tokenCalls).toBe(1);
+  expect(result.imports.filter((r) => r.source === 'home-mini')).toHaveLength(2);
 });

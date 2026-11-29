@@ -7,7 +7,14 @@ import {
   milliseconds,
 } from '../domain/time';
 import { describe, expect, it, vi, afterEach } from 'vitest';
-import { fillHomeMiniGaps, mergeHomeMini } from './homeMini';
+import {
+  HOME_MINI_WARNING,
+  applyHomeMiniResult,
+  fetchHomeMiniTelemetry,
+  fillHomeMiniGaps,
+  mergeHomeMini,
+  planHomeMiniFallback,
+} from './homeMini';
 const start = milliseconds('2026-11-05T00:00:00Z');
 const end = addMilliseconds(start, 3_600_000);
 const row = (readAt: number, consumptionDelta: unknown) => ({
@@ -296,4 +303,122 @@ it.each([
     unavailable: false,
   });
   expect(f).toHaveBeenCalledTimes(1);
+});
+
+it('plans newest-first immutable windows, skips failed agreements when no recent gaps exist, and merges results idempotently', async () => {
+  expect(
+    planHomeMiniFallback({
+      agreements: { status: 'failed' },
+      mpan: 'MPAN',
+      serial: 'SERIAL',
+      from: '2026-09-01T00:00:00Z',
+      to: '2026-09-10T00:00:00Z',
+      readings: [],
+      now: milliseconds('2026-11-06T10:00:00Z'),
+    }),
+  ).toEqual({ status: 'none' });
+
+  const plan = planHomeMiniFallback({
+    agreements: {
+      status: 'ready',
+      agreements: [
+        {
+          meterPoint: {
+            mpan: 'MPAN',
+            meters: [
+              {
+                serialNumber: 'SERIAL',
+                smartImportElectricityMeter: { deviceId: 'mini-1' },
+              },
+            ],
+          },
+        },
+      ],
+    },
+    mpan: 'MPAN',
+    serial: 'SERIAL',
+    from: '2026-11-04T00:00:00Z',
+    to: '2026-11-06T00:00:00Z',
+    readings: [],
+    now: milliseconds('2026-11-06T00:00:00Z'),
+  });
+
+  expect(plan.status).toBe('ready');
+  if (plan.status !== 'ready') throw new Error('Expected ready plan');
+  expect(plan.job.windows).toEqual([
+    [milliseconds('2026-11-05T00:00:00Z'), milliseconds('2026-11-06T00:00:00Z')],
+    [milliseconds('2026-11-04T00:00:00Z'), milliseconds('2026-11-05T00:00:00Z')],
+  ]);
+  expect(plan.job.range).toEqual({
+    start: milliseconds('2026-11-04T00:00:00Z'),
+    end: milliseconds('2026-11-06T00:00:00Z'),
+  });
+
+  const requestedStarts: string[] = [];
+  vi.stubGlobal(
+    'fetch',
+    vi.fn(async (_url: string, init?: RequestInit) => {
+      const body = JSON.parse(String(init?.body)) as { variables: { start: string } };
+      requestedStarts.push(body.variables.start);
+      return {
+        ok: true,
+        json: async () => ({
+          data: raw(row(milliseconds(body.variables.start), '200')),
+        }),
+      };
+    }),
+  );
+
+  const first = await fetchHomeMiniTelemetry({
+    deviceId: plan.job.deviceId,
+    windows: plan.job.windows,
+    token: 'jwt',
+    signal: new AbortController().signal,
+  });
+  const second = await fetchHomeMiniTelemetry({
+    deviceId: plan.job.deviceId,
+    windows: plan.job.windows,
+    token: 'jwt',
+    signal: new AbortController().signal,
+  });
+
+  expect(requestedStarts).toEqual([
+    '2026-11-05T00:00:00.000Z',
+    '2026-11-04T00:00:00.000Z',
+    '2026-11-05T00:00:00.000Z',
+    '2026-11-04T00:00:00.000Z',
+  ]);
+  expect(first.readings).toHaveLength(2);
+  expect(second.readings).toHaveLength(2);
+
+  const baseDataset = {
+    sessions: [],
+    eventDays: [],
+    imports: [
+      {
+        interval_start: '2026-11-05T00:00:00.000Z',
+        interval_end: '2026-11-05T00:30:00.000Z',
+        consumption: 0.9,
+      },
+    ],
+    exports: null,
+    holidays: [],
+    baselineIssues: [],
+    warnings: [],
+    fetchedAt: '2026-11-06T00:00:00Z',
+    mpan: 'MPAN',
+  };
+
+  const merged = applyHomeMiniResult(baseDataset, { readings: first.readings, unavailable: true });
+  expect(merged.imports).toEqual([
+    baseDataset.imports[0],
+    {
+      interval_start: '2026-11-04T00:00:00.000Z',
+      interval_end: '2026-11-04T00:30:00.000Z',
+      consumption: '0.2',
+      source: 'home-mini',
+    },
+  ]);
+  expect(merged.warnings).toEqual([HOME_MINI_WARNING]);
+  expect(applyHomeMiniResult(baseDataset, { readings: [], unavailable: false })).toBe(baseDataset);
 });

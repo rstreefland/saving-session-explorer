@@ -120,6 +120,7 @@ function SessionLens({ load }: AppProps) {
   );
 
   const warnings = data ? (type !== 'WEEKEND_HAPPY_HOUR' ? dataWarnings(data) : data.warnings) : [];
+  const homeMiniPendingRange = demo ? null : remote.homeMiniPendingRange;
   const error = validationError || remote.error;
 
   function reset(forget = false) {
@@ -207,7 +208,7 @@ function SessionLens({ load }: AppProps) {
           {demo && <div className="notice demo">Demo account (sample data).</div>}
           {data && (
             <>
-              {!hasHalfHourlyReadings && (
+              {!hasHalfHourlyReadings && !homeMiniPendingRange && (
                 <div className="notice">
                   <h3>Half-hourly readings are needed</h3>
                   <p>
@@ -225,7 +226,21 @@ function SessionLens({ load }: AppProps) {
                 type={type}
                 onTypeChange={setType}
               />
-              <MeterDataNotes coverage={coverage} warnings={warnings} />
+              {homeMiniPendingRange && (
+                <div className="home-mini-status" role="status" aria-live="polite">
+                  <div className="loading-meter" aria-hidden="true">
+                    <span />
+                    <span />
+                    <span />
+                  </div>
+                  <span>Checking Octopus Home Mini for recent missing readings…</span>
+                </div>
+              )}
+              <MeterDataNotes
+                coverage={coverage}
+                warnings={warnings}
+                homeMiniPendingRange={homeMiniPendingRange}
+              />
               <p className="fine-print">
                 Fetched {formatDate(data.fetchedAt)}, {clockTime(data.fetchedAt)}.
                 {data.meterSerials && (
