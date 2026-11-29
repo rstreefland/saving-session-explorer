@@ -1,5 +1,6 @@
 import { z } from 'zod';
-import { AUTH, GRAPHQL, graphql } from './transport';
+import { withKrakenToken, type KrakenTokenProvider } from './krakenAuth';
+import { GRAPHQL, graphql } from './transport';
 
 z.config({ jitless: true });
 
@@ -7,22 +8,13 @@ export async function fetchHappyHourTokens({
   account,
   key,
   signal,
+  tokenProvider,
 }: {
   account: string;
   key: string;
   signal: AbortSignal;
+  tokenProvider?: KrakenTokenProvider;
 }): Promise<number> {
-  const auth = z
-    .object({ obtainKrakenToken: z.object({ token: z.string() }) })
-    .parse(
-      await graphql(
-        AUTH,
-        'mutation Token($key: String!) { obtainKrakenToken(input: { APIKey: $key }) { token } }',
-        { key },
-        signal,
-      ),
-    );
-
   const data = z
     .object({
       savingSessions: z.object({
@@ -30,21 +22,27 @@ export async function fetchHappyHourTokens({
       }),
     })
     .parse(
-      await graphql(
-        GRAPHQL,
-        `
-          query HappyHourTokens($account: String!) {
-            savingSessions {
-              account(accountNumber: $account) {
-                tokenBalance
-              }
-            }
-          }
-        `,
-        { account },
+      await withKrakenToken({
+        key,
         signal,
-        auth.obtainKrakenToken.token,
-      ),
+        tokenProvider,
+        run: (token) =>
+          graphql(
+            GRAPHQL,
+            `
+              query HappyHourTokens($account: String!) {
+                savingSessions {
+                  account(accountNumber: $account) {
+                    tokenBalance
+                  }
+                }
+              }
+            `,
+            { account },
+            signal,
+            token,
+          ),
+      }),
     );
 
   return data.savingSessions.account.tokenBalance;

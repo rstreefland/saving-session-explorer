@@ -9,6 +9,7 @@ import {
 } from '../domain/time';
 import { numericSchema } from './numericSchema';
 import { z } from 'zod';
+import { withKrakenToken, type KrakenTokenProvider } from './krakenAuth';
 import { AUTH, graphql } from './transport';
 import type { Reading } from '../domain/types';
 
@@ -30,21 +31,28 @@ export const TELEMETRY_QUERY = `query HomeMiniReadings($device: String!, $start:
     readAt consumptionDelta
   }
 }`;
+export const electricityAgreementsSchema = z.array(
+  z.object({
+    meterPoint: z.object({
+      mpan: z.string(),
+      meters: z.array(
+        z.object({
+          serialNumber: z.string(),
+          smartImportElectricityMeter: z.object({ deviceId: z.string() }).nullable(),
+        }),
+      ),
+    }),
+  }),
+);
+
+export type ElectricityAgreement = z.infer<typeof electricityAgreementsSchema>[number];
+
+export type HomeMiniAgreements =
+  { status: 'ready'; agreements: ElectricityAgreement[] } | { status: 'failed' };
+
 const devicesSchema = z.object({
   account: z.object({
-    electricityAgreements: z.array(
-      z.object({
-        meterPoint: z.object({
-          mpan: z.string(),
-          meters: z.array(
-            z.object({
-              serialNumber: z.string(),
-              smartImportElectricityMeter: z.object({ deviceId: z.string() }).nullable(),
-            }),
-          ),
-        }),
-      }),
-    ),
+    electricityAgreements: electricityAgreementsSchema,
   }),
 });
 const telemetrySchema = z.object({
@@ -100,12 +108,15 @@ export function mergeHomeMini(
 export async function fillHomeMiniGaps(options: {
   account: string;
   token: string;
+  key?: string;
+  tokenProvider?: KrakenTokenProvider;
   mpan: string;
   serial: string;
   from: string;
   to: string;
   readings: Reading[];
   signal: AbortSignal;
+  agreements?: HomeMiniAgreements;
   now?: number;
 }): Promise<{ readings: Reading[]; unavailable: boolean }> {
   const { signal } = options;
@@ -138,11 +149,18 @@ export async function fillHomeMiniGaps(options: {
   }
   if (!windows.length) return { readings, unavailable: false };
   try {
-    const data = devicesSchema.parse(
-      await graphql(AUTH, DEVICE_QUERY, { account: options.account }, signal, options.token),
-    );
+    let agreements: ElectricityAgreement[];
+    if (options.agreements) {
+      if (options.agreements.status === 'failed') return { readings, unavailable: true };
+      agreements = options.agreements.agreements;
+    } else {
+      const data = devicesSchema.parse(
+        await graphql(AUTH, DEVICE_QUERY, { account: options.account }, signal, options.token),
+      );
+      agreements = data.account.electricityAgreements;
+    }
     const ids = new Set(
-      data.account.electricityAgreements.flatMap((a) =>
+      agreements.flatMap((a) =>
         a.meterPoint.mpan === options.mpan
           ? a.meterPoint.meters
               .filter((m) => m.serialNumber === options.serial)
@@ -157,13 +175,16 @@ export async function fillHomeMiniGaps(options: {
     // Daily requests work where larger telemetry ranges can fail. Stop on failure
     // (including rate limiting), preserving any successful days and standard data.
     for (const [from, to] of windows.reverse()) {
-      const raw = await graphql(
-        AUTH,
-        TELEMETRY_QUERY,
-        { device, start: instantString(from), end: instantString(to) },
-        signal,
-        options.token,
-      );
+      const variables = { device, start: instantString(from), end: instantString(to) };
+      const raw =
+        options.key && options.tokenProvider
+          ? await withKrakenToken({
+              key: options.key,
+              tokenProvider: options.tokenProvider,
+              signal,
+              run: (activeToken) => graphql(AUTH, TELEMETRY_QUERY, variables, signal, activeToken),
+            })
+          : await graphql(AUTH, TELEMETRY_QUERY, variables, signal, options.token);
       readings = mergeHomeMini(readings, raw, from, to);
     }
     return { readings, unavailable: false };

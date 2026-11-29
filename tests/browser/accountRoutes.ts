@@ -137,6 +137,33 @@ export async function connectedAccount({
           },
         });
       }
+      if (operation === 'AccountContext') {
+        return route.fulfill({
+          json: {
+            data: {
+              account: {
+                number: 'A-TEST',
+                billingName: 'Example Account Holder With A Longer Name',
+                electricityAgreements: homeMini
+                  ? [
+                      {
+                        meterPoint: {
+                          mpan: '123',
+                          meters: [
+                            {
+                              serialNumber: 'SYNTHETIC',
+                              smartImportElectricityMeter: { deviceId: 'mini-test' },
+                            },
+                          ],
+                        },
+                      },
+                    ]
+                  : [],
+              },
+            },
+          },
+        });
+      }
       throw new Error('Unexpected browser fixture authentication operation');
     }
 

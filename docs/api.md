@@ -9,20 +9,30 @@ All network requests run directly from the browser and are restricted by the pro
 
 ## Endpoints and authentication
 
-| Endpoint                                                                          | Auth                                     | Purpose                                                               | Required?             |
-| --------------------------------------------------------------------------------- | ---------------------------------------- | --------------------------------------------------------------------- | --------------------- |
-| `POST https://api.oegb-kraken.energy/v1/graphql/`                                 | API key (`obtainKrakenToken`)            | Exchange API key for a Kraken JWT                                     | Required              |
-| `POST https://api.backend.octopus.energy/v1/graphql/`                             | Kraken token                             | Saving Sessions calendar, `eventCount`, signed-up MPAN, joined events | Required              |
-| `GET https://api.oegb-kraken.energy/v1/accounts/{account}/`                       | Basic (`API key:`)                       | Properties, electricity meter points, and meter serials               | Required              |
-| `GET https://api.oegb-kraken.energy/v1/electricity-meter-points/.../consumption/` | Basic (`API key:`)                       | Half-hourly import (and optional linked export) kWh readings          | Import yes; export no |
-| `GET https://www.gov.uk/bank-holidays.json`                                       | None                                     | UK bank holiday dates by region                                       | Optional (baselines)  |
-| `POST https://api.oegb-kraken.energy/v1/graphql/`                                 | Kraken token                             | Account number and billing name (`fetchAccountProfile`)               | Optional              |
-| `POST https://api.oegb-kraken.energy/v1/graphql/`                                 | Kraken token                             | Home Mini `deviceId` lookup and daily half-hourly Wh telemetry        | Optional              |
-| `POST https://api.backend.octopus.energy/v1/graphql/`                             | Kraken token (`obtainKrakenToken` first) | Account-wide Happy Hours `tokenBalance`                               | Optional              |
+| Endpoint                                                                          | Auth                          | Purpose                                                                           | Required?             |
+| --------------------------------------------------------------------------------- | ----------------------------- | --------------------------------------------------------------------------------- | --------------------- |
+| `POST https://api.oegb-kraken.energy/v1/graphql/`                                 | API key (`obtainKrakenToken`) | Exchange API key for a Kraken JWT (shared in-memory per account scope)            | Required              |
+| `POST https://api.backend.octopus.energy/v1/graphql/`                             | Kraken token                  | Saving Sessions calendar, `eventCount`, signed-up MPAN, joined events             | Required              |
+| `GET https://api.oegb-kraken.energy/v1/accounts/{account}/`                       | Basic (`API key:`)            | Properties, electricity meter points, and meter serials                           | Required              |
+| `GET https://api.oegb-kraken.energy/v1/electricity-meter-points/.../consumption/` | Basic (`API key:`)            | Half-hourly import (and optional linked export) kWh readings                      | Import yes; export no |
+| `GET https://www.gov.uk/bank-holidays.json`                                       | None                          | UK bank holiday dates by region (cached in memory for 1 hour)                     | Optional (baselines)  |
+| `POST https://api.oegb-kraken.energy/v1/graphql/`                                 | Kraken token                  | Account number, billing name, and Home Mini agreements (`AccountContext`)         | Optional              |
+| `POST https://api.oegb-kraken.energy/v1/graphql/`                                 | Kraken token                  | Home Mini daily half-hourly Wh telemetry (and `deviceId` lookup when unpreloaded) | Optional              |
+| `POST https://api.backend.octopus.energy/v1/graphql/`                             | Kraken token (shared cache)   | Account-wide Happy Hours `tokenBalance`                                           | Optional              |
 
 ## Request safety, pagination, and cancellation
 
-Defined in [transport.ts](../src/api/transport.ts) and [client.ts](../src/api/client.ts):
+Defined in [transport.ts](../src/api/transport.ts), [krakenAuth.ts](../src/api/krakenAuth.ts), and
+[client.ts](../src/api/client.ts):
+
+- **Shared in-memory Kraken JWT:** [krakenAuth.ts](../src/api/krakenAuth.ts) deduplicates
+  concurrent `obtainKrakenToken` calls within the active account scope, caches the token in memory
+  only (respecting `exp` with a safety buffer or a bounded fallback TTL), retries once on `401`/`403`
+  or GraphQL auth errors, and clears on account switch, forget, or unmount.
+- **Parallel initial loading:** `loadDataset` starts REST account discovery and UK bank-holiday
+  loading immediately alongside Kraken JWT acquisition, then fetches Saving Sessions and the
+  combined `AccountContext` query (profile plus active Home Mini agreements, isolating partial
+  GraphQL errors per field) in parallel.
 
 - **Encoding and pagination:** Path segments (`account`, `mpan`, `serial`) are URI-encoded.
   Authenticated pagination verifies every `next` link stays under

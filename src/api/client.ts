@@ -1,4 +1,13 @@
-import { AUTH, GRAPHQL, HttpError, graphql, json } from './transport';
+import {
+  AUTH,
+  GRAPHQL,
+  HttpError,
+  KrakenAuthError,
+  graphql,
+  graphqlEnvelope,
+  hasGraphqlAuthError,
+  json,
+} from './transport';
 export { AUTH, GRAPHQL, graphql } from './transport';
 import { decimal } from '../domain/decimal';
 import {
@@ -11,7 +20,8 @@ import {
 } from '../domain/time';
 import { numericSchema } from './numericSchema';
 import { z } from 'zod';
-import { fillHomeMiniGaps } from './homeMini';
+import { electricityAgreementsSchema, fillHomeMiniGaps, type HomeMiniAgreements } from './homeMini';
+import { isAuthFailure, withKrakenToken, type KrakenTokenProvider } from './krakenAuth';
 import { inferHolidayRegion } from '../domain/region';
 import type { BaselineIssue, Dataset, Reading } from '../domain/types';
 
@@ -60,6 +70,17 @@ export const accountSchema = z.object({
 
 export type Account = z.infer<typeof accountSchema>;
 
+const holidaysSchema = z.record(
+  z.string(),
+  z.object({ events: z.array(z.object({ date: z.string().date() })) }),
+);
+
+export type BankHolidays = z.infer<typeof holidaysSchema>;
+
+export async function fetchBankHolidays(signal: AbortSignal): Promise<BankHolidays> {
+  return holidaysSchema.parse(await json('https://www.gov.uk/bank-holidays.json', {}, signal));
+}
+
 export const SESSION_QUERY = `query Sessions($account: String!) {
   savingSessions {
     events { id startAt endAt rewardPerKwhInOctoPoints }
@@ -71,6 +92,36 @@ export const SESSION_QUERY = `query Sessions($account: String!) {
     }
   }
 }`;
+
+export const ACCOUNT_CONTEXT_QUERY = `query AccountContext($account: String!) {
+  account(accountNumber: $account) {
+    number
+    billingName
+    electricityAgreements(active: true) {
+      meterPoint {
+        mpan
+        meters(includeInactive: false) {
+          serialNumber
+          smartImportElectricityMeter { deviceId }
+        }
+      }
+    }
+  }
+}`;
+
+const errorPathSchema = z.object({
+  path: z.array(z.union([z.string(), z.number()])).optional(),
+});
+
+const profileFieldsSchema = z.object({
+  number: z.string().nullable().optional(),
+  billingName: z.string().nullable().optional(),
+});
+
+interface AccountContextResult {
+  profile: { number: string | null; billingName: string | null } | null;
+  homeMiniAgreements: HomeMiniAgreements;
+}
 
 export async function fetchAccount(
   key: string,
@@ -206,28 +257,97 @@ export interface LoadOptions {
   region: string;
 }
 
-async function fetchAccountProfile(account: string, token: string, signal: AbortSignal) {
+export interface LoadDependencies {
+  tokenProvider?: KrakenTokenProvider;
+  loadHolidays?: (signal: AbortSignal) => Promise<BankHolidays>;
+}
+
+async function fetchAccountContext({
+  account,
+  token,
+  fromCache,
+  signal,
+  parentSignal,
+}: {
+  account: string;
+  token: string;
+  fromCache: boolean;
+  signal: AbortSignal;
+  parentSignal: AbortSignal;
+}): Promise<AccountContextResult> {
   try {
-    const data = await graphql(
-      AUTH,
-      'query AccountProfile($account: String!) { account(accountNumber: $account) { number billingName } }',
-      { account },
+    const envelope = await graphqlEnvelope({
+      url: AUTH,
+      query: ACCOUNT_CONTEXT_QUERY,
+      variables: { account },
       signal,
       token,
-    );
+    });
 
-    return z
-      .object({
-        account: z
-          .object({ number: z.string().nullable(), billingName: z.string().nullable() })
-          .nullable(),
-      })
-      .parse(data).account;
+    if (fromCache && envelope.errors.length && hasGraphqlAuthError(envelope.errors)) {
+      throw new KrakenAuthError();
+    }
+
+    let hasTopLevelError = false;
+    let hasProfileError = false;
+    let hasAgreementsError = false;
+
+    for (const entry of envelope.errors) {
+      const parsed = errorPathSchema.safeParse(entry);
+      const path = parsed.success ? parsed.data.path : undefined;
+
+      if (!path || path.length < 2 || path[0] !== 'account') {
+        hasTopLevelError = true;
+      } else if (path[1] === 'number' || path[1] === 'billingName') {
+        hasProfileError = true;
+      } else if (path[1] === 'electricityAgreements') {
+        hasAgreementsError = true;
+      } else {
+        hasTopLevelError = true;
+      }
+    }
+
+    const accountContainer = z
+      .object({ account: z.record(z.string(), z.unknown()).nullable() })
+      .safeParse(envelope.data);
+
+    if (!accountContainer.success) {
+      return { profile: null, homeMiniAgreements: { status: 'failed' } };
+    }
+
+    const accountData = accountContainer.data.account;
+    if (accountData === null) {
+      return { profile: null, homeMiniAgreements: { status: 'failed' } };
+    }
+
+    let profile: { number: string | null; billingName: string | null } | null = null;
+    if (!hasTopLevelError && !hasProfileError) {
+      const parsedProfile = profileFieldsSchema.safeParse(accountData);
+      if (parsedProfile.success) {
+        profile = {
+          number: parsedProfile.data.number ?? null,
+          billingName: parsedProfile.data.billingName ?? null,
+        };
+      }
+    }
+
+    let homeMiniAgreements: HomeMiniAgreements = { status: 'failed' };
+    if (!hasTopLevelError && !hasAgreementsError) {
+      const parsedAgreements = electricityAgreementsSchema.safeParse(
+        accountData.electricityAgreements,
+      );
+      if (parsedAgreements.success) {
+        homeMiniAgreements = { status: 'ready', agreements: parsedAgreements.data };
+      }
+    }
+
+    return { profile, homeMiniAgreements };
   } catch (error) {
-    if (signal.aborted) throw error;
+    if (parentSignal.aborted || signal.aborted) throw error;
+    if (fromCache && isAuthFailure(error)) throw error;
 
-    // Profile information is optional; it must not prevent meter results from loading.
-    return null;
+    // Profile and Home Mini discovery are optional; they must not prevent meter results from loading.
+    return { profile: null, homeMiniAgreements: { status: 'failed' } };
   }
 }
 
@@ -245,32 +365,68 @@ async function optionalDependency<T>(
   }
 }
 
-export async function loadDataset(options: LoadOptions, signal: AbortSignal): Promise<Dataset> {
+export async function loadDataset(
+  options: LoadOptions,
+  signal: AbortSignal,
+  deps?: LoadDependencies,
+): Promise<Dataset> {
   const { key, account, from, to, region } = options;
 
-  const auth = z
-    .object({ obtainKrakenToken: z.object({ token: z.string() }) })
-    .parse(
-      await graphql(
-        AUTH,
-        'mutation Token($key: String!) { obtainKrakenToken(input: { APIKey: $key }) { token } }',
-        { key },
-        signal,
-      ),
-    );
+  const stageController = new AbortController();
+  const onParentAbort = () => stageController.abort(signal.reason);
 
-  const [rawSessions, details, rawHolidays, profile] = await Promise.all([
-    graphql(GRAPHQL, SESSION_QUERY, { account }, signal, auth.obtainKrakenToken.token),
-    fetchAccount(key, account, signal),
-    optionalDependency(
-      async () =>
-        z
-          .record(z.string(), z.object({ events: z.array(z.object({ date: z.string().date() })) }))
-          .parse(await json('https://www.gov.uk/bank-holidays.json', {}, signal)),
-      signal,
-    ),
-    fetchAccountProfile(account, auth.obtainKrakenToken.token, signal),
-  ]);
+  if (signal.aborted) {
+    stageController.abort(signal.reason);
+  } else {
+    signal.addEventListener('abort', onParentAbort, { once: true });
+  }
+
+  let token = '';
+  let rawSessions: unknown;
+  let accountContext: AccountContextResult;
+  let details: Account;
+  let rawHolidays: { available: true; value: BankHolidays } | { available: false };
+
+  try {
+    const authBranch = withKrakenToken({
+      key,
+      tokenProvider: deps?.tokenProvider,
+      signal: stageController.signal,
+      run: async (resolvedToken, lease) => {
+        token = resolvedToken;
+        const [sessionsData, contextData] = await Promise.all([
+          graphql(GRAPHQL, SESSION_QUERY, { account }, stageController.signal, resolvedToken),
+          fetchAccountContext({
+            account,
+            token: resolvedToken,
+            fromCache: lease.fromCache,
+            signal: stageController.signal,
+            parentSignal: signal,
+          }),
+        ]);
+        return { sessionsData, contextData };
+      },
+    });
+
+    const holidaysLoader = deps?.loadHolidays ?? fetchBankHolidays;
+    const holidaysBranch = optionalDependency(() => holidaysLoader(stageController.signal), signal);
+
+    const [authResult, accountDetails, holidaysResult] = await Promise.all([
+      authBranch,
+      fetchAccount(key, account, stageController.signal),
+      holidaysBranch,
+    ]);
+
+    rawSessions = authResult.sessionsData;
+    accountContext = authResult.contextData;
+    details = accountDetails;
+    rawHolidays = holidaysResult;
+  } catch (error) {
+    if (!signal.aborted) stageController.abort(error);
+    throw error;
+  } finally {
+    signal.removeEventListener('abort', onParentAbort);
+  }
 
   const data = z
     .object({
@@ -370,12 +526,15 @@ export async function loadDataset(options: LoadOptions, signal: AbortSignal): Pr
 
   const homeMini = await fillHomeMiniGaps({
     account,
-    token: auth.obtainKrakenToken.token,
+    token,
+    key,
+    tokenProvider: deps?.tokenProvider,
     mpan,
     serial: importMeter.serial,
     from: historyStart,
     to: end.toInstant().toString(),
     readings: importMeter.readings,
+    agreements: accountContext.homeMiniAgreements,
     signal,
   });
 
@@ -397,6 +556,8 @@ export async function loadDataset(options: LoadOptions, signal: AbortSignal): Pr
   const eventRates = new Map(
     data.events.map((event) => [event.id, event.rewardPerKwhInOctoPoints]),
   );
+
+  const profile = accountContext.profile;
 
   return {
     sessions: data.account.joinedEvents

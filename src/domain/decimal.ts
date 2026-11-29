@@ -12,12 +12,14 @@ export const total = (values: (Decimal | null)[]): Decimal | null => {
   return values.reduce<Decimal>((sum, value) => sum.plus(value ?? 0), decimal(0));
 };
 
+const INTEGER_FORMATTER = new Intl.NumberFormat('en-GB');
+
 /** Round in Decimal; Intl groups the integer without a lossy Number conversion. */
 export const formatNumeric = (value: Numeric | Decimal, maximumFractionDigits = 3) => {
   const [integer, fraction = ''] = decimal(value)
     .toFixed(maximumFractionDigits, Decimal.ROUND_HALF_UP)
     .split('.');
-  const grouped = BigInt(integer).toLocaleString('en-GB');
+  const grouped = INTEGER_FORMATTER.format(BigInt(integer));
   const suffix = fraction.replace(/0+$/, '');
   return `${integer === '-0' ? '-' : ''}${grouped}${suffix ? `.${suffix}` : ''}`;
 };

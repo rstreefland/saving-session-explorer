@@ -1,12 +1,5 @@
 import { decimal } from './domain/decimal';
-import {
-  Temporal,
-  elapsedHalfHour,
-  day,
-  clockTime,
-  formatDate,
-  todayInLondon,
-} from './domain/time';
+import { Temporal, day, clockTime, formatDate, todayInLondon } from './domain/time';
 import { useEffect, useMemo, useState } from 'react';
 import { QueryClientProvider } from '@tanstack/react-query';
 import { Activity, Moon, Sun } from 'lucide-react';
@@ -14,9 +7,9 @@ import { loadDataset } from './api/client';
 import { createQueryClient } from './api/queryClient';
 import { dataWarnings } from './domain/availability';
 import { sessionTotals } from './domain/totals';
-import { calculateAll } from './domain/calculate';
+import { calculateAll, indexDatasetReadings } from './domain/calculate';
 import { last30Days, validRange, type Preset } from './domain/dateRange';
-import { readingCoverage } from './domain/coverage';
+import { readingCoverageViews } from './domain/coverage';
 import { demoDataset } from './domain/demo';
 import type { Dataset } from './domain/types';
 import { LoadingState } from './components/LoadingState';
@@ -87,32 +80,44 @@ function SessionLens({ load }: AppProps) {
 
   const data = demo ?? remote.data;
   const { from, to } = range;
-  const results = useMemo(() => (data ? calculateAll(data) : []), [data]);
-
-  const coverage = useMemo(
-    () =>
-      data && validRange(from, to)
-        ? readingCoverage(
-            type === 'WEEKEND_HAPPY_HOUR' ? { ...data, exports: null } : data,
-            from,
-            to,
-          )
-        : null,
-    [data, from, to, type],
+  const indexed = useMemo(() => (data ? indexDatasetReadings(data) : null), [data]);
+  const results = useMemo(
+    () => (data && indexed ? calculateAll(data, indexed) : []),
+    [data, indexed],
   );
 
-  const visible = results
-    .filter(
-      (r) =>
-        r.session.eventType === type &&
-        day(r.session.startAt) >= from &&
-        day(r.session.startAt) <= to,
-    )
-    .sort(
-      (a, b) =>
-        Temporal.Instant.compare(b.session.startAt, a.session.startAt) ||
-        decimal(b.session.eventId).comparedTo(a.session.eventId),
-    );
+  const coverageViews = useMemo(
+    () =>
+      data && indexed && validRange(from, to)
+        ? readingCoverageViews({ data, from, to, indexed })
+        : null,
+    [data, indexed, from, to],
+  );
+
+  const coverage = coverageViews
+    ? type === 'WEEKEND_HAPPY_HOUR'
+      ? coverageViews.importOnly
+      : coverageViews.withExports
+    : null;
+
+  const hasHalfHourlyReadings = indexed?.hasHalfHourlyReadings ?? false;
+
+  const visible = useMemo(
+    () =>
+      results
+        .filter(
+          (r) =>
+            r.session.eventType === type &&
+            day(r.session.startAt) >= from &&
+            day(r.session.startAt) <= to,
+        )
+        .sort(
+          (a, b) =>
+            Temporal.Instant.compare(b.session.startAt, a.session.startAt) ||
+            decimal(b.session.eventId).comparedTo(a.session.eventId),
+        ),
+    [results, type, from, to],
+  );
 
   const warnings = data ? (type !== 'WEEKEND_HAPPY_HOUR' ? dataWarnings(data) : data.warnings) : [];
   const error = validationError || remote.error;
@@ -202,7 +207,7 @@ function SessionLens({ load }: AppProps) {
           {demo && <div className="notice demo">Demo account (sample data).</div>}
           {data && (
             <>
-              {!data.imports.some((r) => elapsedHalfHour(r.interval_start, r.interval_end)) && (
+              {!hasHalfHourlyReadings && (
                 <div className="notice">
                   <h3>Half-hourly readings are needed</h3>
                   <p>
