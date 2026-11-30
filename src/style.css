@@ -626,10 +626,6 @@ th {
   align-items: end;
 }
 
-.calculation-values.import-only {
-  grid-template-columns: 1fr;
-}
-
 .calculation-value,
 .calculation-contribution {
   margin: 0;
@@ -766,6 +762,10 @@ th {
   text-align: right;
 }
 
+.session-details .reading-table thead {
+  background: transparent;
+}
+
 .session-details .reading-table thead th {
   font-size: var(--results-secondary-size);
   color: var(--muted);
@@ -838,15 +838,47 @@ th {
   color: var(--muted);
 }
 
-.session-details .reference-table .reference-value {
+.session-details .reference-table .reference-value,
+.session-details .happy-hour-table .reading-value {
   display: inline-flex;
   align-items: center;
   justify-content: flex-end;
 }
 
-.session-details .reference-table .tooltip-icon {
+.session-details .reference-table .tooltip-icon,
+.session-details .happy-hour-table .tooltip-icon {
   margin-top: -6px;
   margin-bottom: -6px;
+}
+
+.session-details .happy-hour-table {
+  table-layout: auto;
+}
+
+.session-details .happy-hour-table tbody th,
+.session-details .happy-hour-table tbody td {
+  padding: 10px 0;
+  vertical-align: middle;
+}
+
+.session-details .happy-hour-table tfoot th,
+.session-details .happy-hour-table tfoot td {
+  padding: 12px 0 10px;
+  border-top: 1px solid var(--line-strong);
+  border-bottom: 0;
+  vertical-align: middle;
+}
+
+.happy-hour-readings > .reading-note {
+  margin: 0 0 12px;
+}
+
+.happy-hour-readings .reading-explanation {
+  padding-top: 10px;
+}
+
+.happy-hour-readings .reading-explanation p:last-child {
+  margin-bottom: 0;
 }
 
 .calculation-gaps {
@@ -855,6 +887,11 @@ th {
   background: var(--surface);
   padding: 14px 16px;
   margin-top: 18px;
+}
+
+.session-details > .calculation-gaps:first-child {
+  margin-top: 0;
+  margin-bottom: 12px;
 }
 
 .calculation-gaps ul {

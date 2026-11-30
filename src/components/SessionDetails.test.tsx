@@ -150,26 +150,93 @@ it('shows missing readings as placeholders without producing a complete total', 
   expect(screen.getByRole('heading', { name: 'What’s missing' })).toBeVisible();
 });
 
-it('adds Happy Hour import readings without baseline equations or a promise of credit', async () => {
+it('shows Happy Hour half-hour readings in a single view without tabs or baseline equations', () => {
   const result = calculateAll(demoDataset(true)).find(
     (r) => r.session.eventType === 'WEEKEND_HAPPY_HOUR',
   )!;
 
   render(<SessionDetails result={result} />);
 
-  const summary = screen.getByRole('region', { name: 'Calculation summary' });
-  const readings = within(summary).getAllByRole('group', { name: 'Imported usage' });
+  const region = screen.getByRole('region', { name: 'Half-hour imported readings' });
+  const table = within(region).getByRole('table', { name: 'Half-hour imported readings' });
+  const rows = within(table).getAllByRole('row');
 
-  expect(readings).toHaveLength(2);
-  expect(readings[0]).toHaveTextContent('Imported0.150');
-  expect(screen.getByRole('group', { name: 'Session energy total' })).toHaveTextContent(
-    'Total imported0.300 kWh',
+  expect(screen.queryByRole('tablist')).not.toBeInTheDocument();
+  expect(screen.queryByRole('tab')).not.toBeInTheDocument();
+  expect(screen.queryByRole('table', { name: 'Usage comparison' })).not.toBeInTheDocument();
+  expect(rows).toHaveLength(4);
+  expect(rows[0]).toHaveTextContent('Half-hourImported (kWh)');
+  expect(rows[1]).toHaveTextContent('0.150');
+  expect(rows[2]).toHaveTextContent('0.150');
+  expect(rows[3]).toHaveTextContent('Total imported0.300');
+  expect(region).toHaveTextContent(
+    'Imported electricity is added up half-hour by half-hour. No baseline comparison is needed.',
   );
-  expect(summary).toHaveTextContent('No baseline comparison is needed.');
-  expect(within(summary).queryByText('−')).not.toBeInTheDocument();
+  expect(region).toHaveTextContent(
+    'Octopus calculates the bill credit using your tariff and the session rules.',
+  );
+  expect(within(region).queryByText('−')).not.toBeInTheDocument();
   expect(screen.queryByText(/Days used for baseline/)).not.toBeInTheDocument();
-  await userEvent.click(screen.getByRole('tab', { name: 'Compare' }));
   expect(screen.queryByText(/Octopus appears to round the reward/)).not.toBeInTheDocument();
+});
+
+it('places provisional clock icons to the right of provisional Happy Hour readings', async () => {
+  const data = demoDataset(true);
+  const happySession = data.sessions.find((s) => s.eventType === 'WEEKEND_HAPPY_HOUR')!;
+  const start = milliseconds(happySession.startAt);
+  data.imports.find((r) => milliseconds(r.interval_start) === start)!.source = 'home-mini';
+  const result = calculateAll(data).find((r) => r.session.eventType === 'WEEKEND_HAPPY_HOUR')!;
+
+  render(<SessionDetails result={result} />);
+
+  const table = screen.getByRole('table', { name: 'Half-hour imported readings' });
+  const rows = within(table).getAllByRole('row');
+  const firstValue = rows[1].querySelector('.reading-value')!;
+  const totalValue = rows[3].querySelector('.reading-value')!;
+  const firstClock = within(rows[1]).getByRole('button', { name: 'Provisional reading' });
+  const totalClock = within(rows[3]).getByRole('button', { name: 'Provisional reading' });
+
+  expect(firstValue.firstChild?.textContent).toBe('0.150');
+  expect(firstValue.lastElementChild).toBe(firstClock);
+  expect(
+    within(rows[2]).queryByRole('button', { name: 'Provisional reading' }),
+  ).not.toBeInTheDocument();
+  expect(totalValue.firstChild?.textContent).toBe('0.300');
+  expect(totalValue.lastElementChild).toBe(totalClock);
+
+  await userEvent.click(firstClock);
+  expect(screen.getByRole('tooltip')).toHaveTextContent('Home Mini');
+});
+
+it('shows missing Happy Hour readings as placeholders without a provisional total icon', () => {
+  const data = demoDataset(true);
+  const happySession = data.sessions.find((s) => s.eventType === 'WEEKEND_HAPPY_HOUR')!;
+  const start = milliseconds(happySession.startAt);
+  const secondStart = Temporal.Instant.fromEpochMilliseconds(start).add({
+    minutes: 30,
+  }).epochMilliseconds;
+  data.imports.find((r) => milliseconds(r.interval_start) === start)!.source = 'home-mini';
+  data.imports = data.imports.filter((r) => milliseconds(r.interval_start) !== secondStart);
+  const result = calculateAll(data).find((r) => r.session.eventType === 'WEEKEND_HAPPY_HOUR')!;
+
+  render(<SessionDetails result={result} />);
+
+  const table = screen.getByRole('table', { name: 'Half-hour imported readings' });
+  const rows = within(table).getAllByRole('row');
+
+  expect(screen.getByRole('heading', { name: 'What’s missing' })).toBeVisible();
+  expect(
+    screen.getByText(
+      'This estimate is incomplete. Available readings are shown; missing figures appear as •••.',
+    ),
+  ).toBeVisible();
+  expect(rows[1]).toHaveTextContent('0.150');
+  expect(within(rows[1]).getByRole('button', { name: 'Provisional reading' })).toBeInTheDocument();
+  expect(rows[2]).toHaveTextContent('•••');
+  expect(rows[3]).toHaveTextContent('Total imported•••');
+  expect(
+    within(rows[3]).queryByRole('button', { name: 'Provisional reading' }),
+  ).not.toBeInTheDocument();
 });
 
 it('shows the actual reference dates and lets the user inspect each half-hour separately', async () => {

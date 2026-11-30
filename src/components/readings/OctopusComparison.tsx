@@ -1,19 +1,15 @@
 import type { Decimal, Numeric } from '../../domain/decimal';
 import type { Calculation } from '../../domain/types';
-import { isHappyHour, reportedShifted } from '../../domain/session';
+import { reportedShifted } from '../../domain/session';
 import { number } from './format';
 import { RewardRoundingExplanation } from '../RewardRoundingExplanation';
 
 export function OctopusComparison({ result }: { result: Calculation }) {
-  const happy = isHappyHour(result.session);
-
-  const rows: [string, Decimal | Numeric | null, Decimal | Numeric | null][] = happy
-    ? [['Imported', result.actual, reportedShifted(result.session)]]
-    : [
-        ['Baseline', result.baseline, result.session.baselineConsumptionDeltaKwh],
-        ['Your usage', result.actual, result.session.consumptionDeltaKwh],
-        ['Shifted for rewards', result.rewarded, reportedShifted(result.session)],
-      ];
+  const rows: [string, Decimal | Numeric | null, Decimal | Numeric | null][] = [
+    ['Baseline', result.baseline, result.session.baselineConsumptionDeltaKwh],
+    ['Your usage', result.actual, result.session.consumptionDeltaKwh],
+    ['Shifted for rewards', result.rewarded, reportedShifted(result.session)],
+  ];
 
   return (
     <section aria-label="Octopus comparison">
@@ -38,8 +34,7 @@ export function OctopusComparison({ result }: { result: Calculation }) {
       </table>
       {result.difference !== null && (
         <p className="neutral-difference">
-          Difference in {happy ? 'imported' : 'shifted'} energy:{' '}
-          {result.difference.gte('0.0005') ? '+' : ''}
+          Difference in shifted energy: {result.difference.gte('0.0005') ? '+' : ''}
           {number(result.difference)} kWh (calculated minus Octopus).
         </p>
       )}

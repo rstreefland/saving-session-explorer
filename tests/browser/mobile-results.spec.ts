@@ -26,6 +26,15 @@ test('mobile tabs fit and expanded readings survive resizing to desktop', async 
     .getByRole('button', { name: /Readings for/ })
     .first()
     .click();
+  await expect
+    .element(page.getByRole('table', { name: 'Half-hour imported readings' }))
+    .toBeVisible();
+  await expect.element(page.getBySelector('.session-details').getByRole('tablist')).toHaveLength(0);
+  await page.getByRole('tab', { name: 'Power down', exact: true }).click();
+  await page
+    .getByRole('button', { name: /Readings for/ })
+    .first()
+    .click();
   await page.getByRole('tab', { name: 'Compare', exact: true }).click();
   await expect.element(page.getByRole('table', { name: 'Usage comparison' })).toBeVisible();
   // Larger screens retain the table.
@@ -39,4 +48,9 @@ test('mobile tabs fit and expanded readings survive resizing to desktop', async 
   await expect
     .element(page.getByRole('button', { name: /Readings for/ }).first())
     .toHaveAttribute('aria-expanded', 'true');
+  await page.getByRole('tab', { name: 'Happy Hours', exact: true }).click();
+  await expect
+    .element(page.getByRole('table', { name: 'Half-hour imported readings' }))
+    .toBeVisible();
+  await expect.element(page.getBySelector('.session-details').getByRole('tablist')).toHaveLength(0);
 });

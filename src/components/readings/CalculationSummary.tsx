@@ -2,7 +2,6 @@ import { positive, type Decimal } from '../../domain/decimal';
 import { ProvisionalIndicator } from '../ProvisionalIndicator';
 import { PLACEHOLDER } from '../placeholder';
 import type { Calculation } from '../../domain/types';
-import { isHappyHour } from '../../domain/session';
 import { halfHourRange, number } from './format';
 
 function EnergyValue({
@@ -28,19 +27,16 @@ function EnergyValue({
 }
 
 export function CalculationSummary({ result }: { result: Calculation }) {
-  const happy = isHappyHour(result.session);
   const up = result.session.eventType === 'TURN_UP';
 
   return (
     <section className="calculation-summary" aria-label="Calculation summary">
       <div className="calculation-heading">
-        <h3>{happy ? 'Imported energy' : 'How your energy was shifted'}</h3>
+        <h3>How your energy was shifted</h3>
         <span>All values in kWh</span>
       </div>
       <p className="calculation-explanation">
-        {happy
-          ? 'No baseline comparison is needed.'
-          : `Only usage ${up ? 'above' : 'below'} baseline counts towards rewards.`}
+        {`Only usage ${up ? 'above' : 'below'} baseline counts towards rewards.`}
       </p>
       {result.rewarded === null && (
         <p className="reading-note">
@@ -58,7 +54,7 @@ export function CalculationSummary({ result }: { result: Calculation }) {
         const baseline = <EnergyValue label="Baseline" value={slot.baseline} />;
         const usage = (
           <EnergyValue
-            label={happy ? 'Imported' : 'Your usage'}
+            label="Your usage"
             value={slot.actual}
             provisional={slot.actualProvisional}
           />
@@ -74,68 +70,51 @@ export function CalculationSummary({ result }: { result: Calculation }) {
               <time dateTime={slot.start}>{time}</time>
             </h4>
             <div
-              className={'calculation-values' + (happy ? ' import-only' : '')}
+              className="calculation-values"
               role="group"
               aria-label={
-                happy
-                  ? 'Imported usage'
-                  : up
-                    ? 'Your usage minus baseline equals change'
-                    : 'Baseline minus your usage equals change'
+                up
+                  ? 'Your usage minus baseline equals change'
+                  : 'Baseline minus your usage equals change'
               }
             >
-              {happy ? (
-                usage
-              ) : (
-                <>
-                  {up ? usage : baseline}
-                  <span className="calculation-operator" aria-hidden="true">
-                    −
-                  </span>
-                  {up ? baseline : usage}
-                  <span className="calculation-operator" aria-hidden="true">
-                    =
-                  </span>
-                  <EnergyValue
-                    label="Change"
-                    value={change}
-                    tone={
-                      change === null || change.abs().lt('0.000000001')
-                        ? undefined
-                        : change.gt(0)
-                          ? 'positive'
-                          : 'negative'
-                    }
-                  />
-                  <dl className="calculation-contribution">
-                    <dt>Counts for rewards</dt>
-                    <dd>
-                      {number(shift)}
-                      {shift !== null && <span className="energy-unit"> kWh</span>}
-                    </dd>
-                  </dl>
-                  {shift === null && <p className="reading-note">Awaiting readings</p>}
-                </>
-              )}
+              {up ? usage : baseline}
+              <span className="calculation-operator" aria-hidden="true">
+                −
+              </span>
+              {up ? baseline : usage}
+              <span className="calculation-operator" aria-hidden="true">
+                =
+              </span>
+              <EnergyValue
+                label="Change"
+                value={change}
+                tone={
+                  change === null || change.abs().lt('0.000000001')
+                    ? undefined
+                    : change.gt(0)
+                      ? 'positive'
+                      : 'negative'
+                }
+              />
+              <dl className="calculation-contribution">
+                <dt>Counts for rewards</dt>
+                <dd>
+                  {number(shift)}
+                  {shift !== null && <span className="energy-unit"> kWh</span>}
+                </dd>
+              </dl>
+              {shift === null && <p className="reading-note">Awaiting readings</p>}
             </div>
           </section>
         );
       })}
       <div className="reading-explanation">
         <p>
-          {happy
-            ? 'Imported electricity is added up half-hour by half-hour. No baseline comparison is needed.'
-            : `Each half-hour is counted separately. Only usage ${up ? 'above' : 'below'} baseline counts towards rewards; other half-hours count as zero.`}
+          {`Each half-hour is counted separately. Only usage ${up ? 'above' : 'below'} baseline counts towards rewards; other half-hours count as zero.`}
         </p>
-        {!happy && (
-          <p>Power down and Power up use electricity imported minus electricity exported.</p>
-        )}
+        <p>Power down and Power up use electricity imported minus electricity exported.</p>
       </div>
-      {happy && (
-        <p className="reading-note">
-          Octopus calculates the bill credit using your tariff and the session rules.
-        </p>
-      )}
     </section>
   );
 }
