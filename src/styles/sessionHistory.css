@@ -603,6 +603,10 @@
   padding: 0;
   border: 0;
 }
+.mobile-session-details .session-details:has(> .happy-hour-readings) {
+  border-top: 1px solid var(--line);
+  padding-top: 14px;
+}
 .mobile-source + .mobile-source {
   padding: 12px 0 12px 12px;
 }

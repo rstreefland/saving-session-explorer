@@ -5,6 +5,7 @@ import type { Calculation } from '../domain/types';
 import { isHappyHour, MISSING_SESSION_EXPLANATION } from '../domain/session';
 import { sessionOutcome } from '../domain/outcome';
 import { CalculationSummary } from './readings/CalculationSummary';
+import { HappyHourReadings } from './readings/HappyHourReadings';
 import { ReferenceReadings } from './readings/ReferenceReadings';
 import { OctopusComparison } from './readings/OctopusComparison';
 import { ProvisionalIndicator } from './ProvisionalIndicator';
@@ -23,14 +24,32 @@ export function SessionDetails({
 }) {
   const id = useId();
   const [localTab, setLocalTab] = useState<DetailTab>('energy');
-  const happy = isHappyHour(result.session);
+
+  if (isHappyHour(result.session)) {
+    return (
+      <div className="session-details">
+        {result.issues.length > 0 && (
+          <div className="calculation-gaps">
+            <h4>What’s missing</h4>
+            <ul>
+              {result.issues.map((issue) => (
+                <li key={issue}>{issue}</li>
+              ))}
+            </ul>
+          </div>
+        )}
+        <HappyHourReadings result={result} />
+      </div>
+    );
+  }
+
   const tabs: { key: DetailTab; label: string; content: React.ReactNode }[] = [
     { key: 'energy', label: 'Energy', content: <CalculationSummary result={result} /> },
   ];
   if (result.session.eventType === 'TURN_DOWN') {
     tabs.push({ key: 'points', label: 'Octopoints', content: <PointsBreakdown result={result} /> });
   }
-  if (!happy && result.slots.length > 0) {
+  if (result.slots.length > 0) {
     tabs.push({
       key: 'baseline',
       label: 'Baseline',
@@ -46,7 +65,7 @@ export function SessionDetails({
 
   return (
     <div className="session-details">
-      {!isHappyHour(result.session) && result.session.resultsStatus === 'MISSING_READINGS' && (
+      {result.session.resultsStatus === 'MISSING_READINGS' && (
         <p className="reading-note" role="note" aria-label="Octopus missing data">
           <strong>Missing data: </strong>
           {MISSING_SESSION_EXPLANATION} Your own estimate may differ from an average credit.
@@ -54,7 +73,7 @@ export function SessionDetails({
       )}
       <dl className="calculation-total" role="group" aria-label="Session energy total">
         <dt>
-          {happy ? 'Total imported' : 'Total shifted for rewards'}
+          Total shifted for rewards
           {result.provisional && <ProvisionalIndicator />}
         </dt>
         <dd>

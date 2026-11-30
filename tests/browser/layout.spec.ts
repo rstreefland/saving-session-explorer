@@ -266,7 +266,11 @@ for (const width of [320, 600, 800, 1280]) {
       .toBe(1);
 
     await page.getByRole('button', { name: /Readings for/ }).click();
-    await expect.element(page.getByRole('region', { name: 'Calculation summary' })).toBeVisible();
+    const happyDetails = page.getBySelector('.session-details');
+    await expect
+      .element(happyDetails.getByRole('table', { name: 'Half-hour imported readings' }))
+      .toBeVisible();
+    await expect.element(happyDetails.getByRole('tablist')).toHaveLength(0);
     fitsViewport();
   });
 }
