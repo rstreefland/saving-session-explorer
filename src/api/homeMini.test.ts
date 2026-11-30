@@ -422,3 +422,81 @@ it('plans newest-first immutable windows, skips failed agreements when no recent
   expect(merged.warnings).toEqual([HOME_MINI_WARNING]);
   expect(applyHomeMiniResult(baseDataset, { readings: [], unavailable: false })).toBe(baseDataset);
 });
+
+it('prioritizes session and baseline days first and bounds telemetry batches to 3 concurrent requests', async () => {
+  const plan = planHomeMiniFallback({
+    agreements: {
+      status: 'ready',
+      agreements: [
+        {
+          meterPoint: {
+            mpan: 'MPAN',
+            meters: [
+              {
+                serialNumber: 'SERIAL',
+                smartImportElectricityMeter: { deviceId: 'mini-1' },
+              },
+            ],
+          },
+        },
+      ],
+    },
+    mpan: 'MPAN',
+    serial: 'SERIAL',
+    from: '2026-11-01T00:00:00Z',
+    to: '2026-11-06T00:00:00Z',
+    readings: [],
+    priorityDays: new Set(['2026-11-02']),
+    now: milliseconds('2026-11-06T00:00:00Z'),
+  });
+
+  expect(plan.status).toBe('ready');
+  if (plan.status !== 'ready') throw new Error('Expected ready plan');
+  expect(plan.job.windows.map(([windowStart]) => instantString(windowStart).slice(0, 10))).toEqual([
+    '2026-11-02',
+    '2026-11-05',
+    '2026-11-04',
+    '2026-11-03',
+    '2026-11-01',
+  ]);
+
+  let inFlight = 0;
+  let peakInFlight = 0;
+  const requestedDays: string[] = [];
+
+  vi.stubGlobal(
+    'fetch',
+    vi.fn(async (_url: string, init?: RequestInit) => {
+      const { start: from } = JSON.parse(String(init?.body)).variables as { start: string };
+      requestedDays.push(from.slice(0, 10));
+      inFlight = decimal(inFlight).plus(1).toNumber();
+      if (inFlight > peakInFlight) peakInFlight = inFlight;
+      await Promise.resolve();
+      inFlight = decimal(inFlight).minus(1).toNumber();
+
+      if (from.startsWith('2026-11-04')) {
+        return { ok: false, status: 429 };
+      }
+
+      return {
+        ok: true,
+        json: async () => ({ data: raw(row(milliseconds(from), '150')) }),
+      };
+    }),
+  );
+
+  const result = await fetchHomeMiniTelemetry({
+    deviceId: plan.job.deviceId,
+    windows: plan.job.windows,
+    token: 'jwt',
+    signal: new AbortController().signal,
+  });
+
+  expect(peakInFlight).toBe(3);
+  expect(requestedDays).toEqual(['2026-11-02', '2026-11-05', '2026-11-04']);
+  expect(result.unavailable).toBe(true);
+  expect(result.readings.map((r) => r.interval_start.slice(0, 10))).toEqual([
+    '2026-11-02',
+    '2026-11-05',
+  ]);
+});

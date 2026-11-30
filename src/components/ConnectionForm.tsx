@@ -1,6 +1,7 @@
 import { useEffect, useState, useRef } from 'react';
 import { KeyRound } from 'lucide-react';
 import { readKey, saveKey, readAccount, saveAccount, forgetAccount } from '../domain/storage';
+import { clearAccountCache } from '../api/localCache';
 
 export function ConnectionForm({
   onConnect,
@@ -50,12 +51,20 @@ export function ConnectionForm({
     setExpanded(true);
     onForget();
 
+    let storageFailed = false;
     try {
       forgetAccount();
     } catch (error) {
       if (!(error instanceof Error)) throw error;
+      storageFailed = true;
       setError(error.message);
     }
+
+    void clearAccountCache().catch((error: unknown) => {
+      if (!storageFailed && error instanceof Error) {
+        setError(error.message);
+      }
+    });
   }
 
   const displayRegion = holidayRegion ?? lastConnection.current.region;

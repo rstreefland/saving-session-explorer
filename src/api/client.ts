@@ -3,7 +3,6 @@ import {
   GRAPHQL,
   HttpError,
   KrakenAuthError,
-  graphql,
   graphqlEnvelope,
   hasGraphqlAuthError,
   json,
@@ -11,37 +10,46 @@ import {
 export { AUTH, GRAPHQL, graphql } from './transport';
 import { decimal } from '../domain/decimal';
 import {
+  addMilliseconds,
   alignedHalfHour,
   elapsedHalfHour,
-  Temporal,
-  midnight,
+  instantString,
   local,
+  midnight,
   milliseconds,
+  roundHalfHour,
+  Temporal,
 } from '../domain/time';
 import { numericSchema } from './numericSchema';
 import { z } from 'zod';
 import {
   HOME_MINI_WARNING,
   applyHomeMiniResult,
-  electricityAgreementsSchema,
   fetchHomeMiniTelemetry,
   planHomeMiniFallback,
+  type ElectricityAgreement,
   type HomeMiniAgreements,
   type HomeMiniJob,
 } from './homeMini';
 import { isAuthFailure, withKrakenToken, type KrakenTokenProvider } from './krakenAuth';
 import { inferHolidayRegion } from '../domain/region';
-import type { BaselineIssue, Dataset, Reading } from '../domain/types';
+import { referenceDays } from '../domain/calculate';
+import { isHappyHour } from '../domain/session';
+import type { BaselineIssue, Dataset, Reading, Session } from '../domain/types';
 
 // Avoid runtime code generation, including Zod's eval probe, under the production CSP.
 z.config({ jitless: true });
 
 const REST = 'https://api.oegb-kraken.energy/v1/';
+const HALF_HOUR = 1_800_000;
+const RECENT_GAP_LOOKBACK_MS = 604_800_000;
+const GRAPHQL_ERROR_MESSAGE =
+  'Octopus could not complete the query. Check credentials and account access; its API may have changed.';
 
 const nullable = numericSchema.nullable();
 const iso = z.string().datetime({ offset: true });
 
-const sessionSchema = z.object({
+export const sessionSchema = z.object({
   eventId: z.number(),
   startAt: iso,
   endAt: iso,
@@ -54,24 +62,28 @@ const sessionSchema = z.object({
   rewardGivenInOctoPoints: nullable,
   rewardGivenInPence: nullable.nullish(),
   energyUsedInKwh: nullable.nullish(),
+  rewardPerKwhInOctoPoints: nullable.nullish(),
 });
 
-const readingSchema = z.object({
+export const readingSchema = z.object({
   interval_start: iso,
   interval_end: iso,
   consumption: numericSchema,
+  source: z.literal('home-mini').optional(),
 });
 
-const meterPoint = z.object({
+export const meterPointSchema = z.object({
   mpan: z.string(),
   is_export: z.boolean(),
   meters: z.array(z.object({ serial_number: z.string() })),
 });
 
+export type MeterPoint = z.infer<typeof meterPointSchema>;
+
 export const accountSchema = z.object({
   properties: z.array(
     z.object({
-      electricity_meter_points: z.array(meterPoint),
+      electricity_meter_points: z.array(meterPointSchema),
     }),
   ),
 });
@@ -94,6 +106,7 @@ export const SESSION_QUERY = `query Sessions($account: String!) {
     events { id startAt endAt rewardPerKwhInOctoPoints }
     eventCount
     account(accountNumber: $account) {
+      tokenBalance
       signedUpMeterPoint { mpan gspGroupId }
       joinedEvents { eventId startAt endAt eventType resultsStatus resultsSetAt
         energyDeltaKwh baselineConsumptionDeltaKwh consumptionDeltaKwh rewardGivenInOctoPoints rewardGivenInPence energyUsedInKwh }
@@ -105,10 +118,11 @@ export const ACCOUNT_CONTEXT_QUERY = `query AccountContext($account: String!) {
   account(accountNumber: $account) {
     number
     billingName
-    electricityAgreements(active: true) {
-      meterPoint {
+    properties(activeFrom: "2000-01-01T00:00:00Z") {
+      electricityMeterPoints {
         mpan
-        meters(includeInactive: false) {
+        direction
+        meters(includeInactive: true) {
           serialNumber
           smartImportElectricityMeter { deviceId }
         }
@@ -126,20 +140,106 @@ const profileFieldsSchema = z.object({
   billingName: z.string().nullable().optional(),
 });
 
+const graphqlPropertiesSchema = z.array(
+  z.object({
+    electricityMeterPoints: z.array(
+      z.object({
+        mpan: z.string(),
+        direction: z.enum(['IMPORT', 'EXPORT']),
+        meters: z.array(
+          z.object({
+            serialNumber: z.string(),
+            smartImportElectricityMeter: z.object({ deviceId: z.string() }).nullable().optional(),
+          }),
+        ),
+      }),
+    ),
+  }),
+);
+
+const tokenBalanceSchema = z.number().int().nonnegative().safe();
+
 interface AccountContextResult {
   profile: { number: string | null; billingName: string | null } | null;
+  accountDetails: Account | null;
   homeMiniAgreements: HomeMiniAgreements;
+}
+
+export type ReadingSpan = readonly [number, number];
+
+export interface MeterReadingCache {
+  readonly serial: string;
+  readonly readings: Reading[];
+  readonly covered: readonly ReadingSpan[];
+}
+
+export type ExportMeterCache =
+  | { readonly status: 'none' }
+  | { readonly status: 'failed' }
+  | {
+      readonly status: 'ready';
+      readonly serial: string;
+      readonly readings: Reading[];
+      readonly covered: readonly ReadingSpan[];
+    };
+
+export interface AccountSnapshot {
+  readonly mpan: string;
+  readonly accountNumber: string;
+  readonly accountHolderName: string | null;
+  readonly selectedRegion?: string;
+  readonly holidayRegionSource: 'Octopus grid supply point' | 'Manual override';
+  readonly holidays: string[];
+  readonly holidaysAvailable: boolean;
+  readonly eventDays: string[];
+  readonly eventHistoryIncomplete: boolean;
+  readonly joinedEvents: Session[];
+  readonly importPoint: MeterPoint;
+  readonly exportPoints: MeterPoint[];
+  readonly homeMiniAgreements: HomeMiniAgreements;
+  readonly happyHourTokens: number | null;
+  readonly fetchedAt: string;
+}
+
+export interface LoadOptions {
+  key: string;
+  account: string;
+  from: string;
+  to: string;
+  region: string;
+}
+
+export interface LoadDependencies {
+  tokenProvider?: KrakenTokenProvider;
+  loadHolidays?: (signal: AbortSignal) => Promise<BankHolidays>;
+  now?: number;
+}
+
+export interface BaseDatasetResult {
+  dataset: Dataset;
+  homeMiniJob: HomeMiniJob | null;
+}
+
+export interface RangeReadingsResult extends BaseDatasetResult {
+  importMeter: MeterReadingCache;
+  exportMeter: ExportMeterCache;
+  token: string;
+}
+
+function restAuthHeader({ key, token }: { key: string; token?: string }): string {
+  return token ? `JWT ${token}` : `Basic ${btoa(key + ':')}`;
 }
 
 export async function fetchAccount(
   key: string,
   account: string,
   signal: AbortSignal,
+  token?: string,
 ): Promise<Account> {
   return accountSchema.parse(
     await json(
       `${REST}accounts/${encodeURIComponent(account)}/`,
-      { headers: { Authorization: `Basic ${btoa(key + ':')}` } },
+      { headers: { Authorization: restAuthHeader({ key, token }) } },
       signal,
     ),
   );
@@ -149,7 +249,13 @@ function consumptionUrl(mpan: string, serial: string, parameters: Record<string,
   return `${REST}electricity-meter-points/${encodeURIComponent(mpan)}/meters/${encodeURIComponent(serial)}/consumption/?${new URLSearchParams(parameters)}`;
 }
 
-async function* readingPages(key: string, firstUrl: string, signal: AbortSignal, maxPages = 100) {
+async function* readingPages(
+  key: string,
+  firstUrl: string,
+  signal: AbortSignal,
+  maxPages = 100,
+  token?: string,
+) {
   let next: string | null = firstUrl;
   const seen = new Set<string>();
 
@@ -161,7 +267,9 @@ async function* readingPages(key: string, firstUrl: string, signal: AbortSignal,
 
     const page = z
       .object({ next: z.string().nullable(), results: z.array(readingSchema) })
-      .parse(await json(next, { headers: { Authorization: `Basic ${btoa(key + ':')}` } }, signal));
+      .parse(
+        await json(next, { headers: { Authorization: restAuthHeader({ key, token }) } }, signal),
+      );
 
     yield page.results;
     next = page.next;
@@ -175,6 +283,7 @@ export async function fetchReadings(
   from: string,
   to: string,
   signal: AbortSignal,
+  token?: string,
 ): Promise<Reading[]> {
   const readings: Reading[] = [];
 
@@ -185,18 +294,34 @@ export async function fetchReadings(
     order_by: 'period',
   });
 
-  for await (const page of readingPages(key, url, signal)) readings.push(...page);
+  for await (const page of readingPages(key, url, signal, 100, token)) readings.push(...page);
 
   return readings;
 }
 
-type MeterPoint = z.infer<typeof meterPoint>;
+function latestValidReadingEnd(readings: readonly Reading[]): number | null {
+  let latest: number | null = null;
+
+  for (const reading of readings) {
+    if (
+      decimal(reading.consumption).gte(0) &&
+      alignedHalfHour(reading.interval_start) &&
+      elapsedHalfHour(reading.interval_start, reading.interval_end)
+    ) {
+      const end = milliseconds(reading.interval_end);
+      if (latest === null || end > latest) latest = end;
+    }
+  }
+
+  return latest;
+}
 
 /** Compare actual half-hour readings, rather than account API ordering or installation dates. */
 export async function selectMeter(
   key: string,
   point: MeterPoint,
   signal: AbortSignal,
+  token?: string,
 ): Promise<string> {
   signal.throwIfAborted();
 
@@ -212,22 +337,9 @@ export async function selectMeter(
       const url = consumptionUrl(point.mpan, serial, { page_size: '100', order_by: '-period' });
 
       try {
-        for await (const page of readingPages(key, url, signal, 10)) {
-          const valid = page.filter((reading) => {
-            return (
-              decimal(reading.consumption).gte(0) &&
-              alignedHalfHour(reading.interval_start) &&
-              elapsedHalfHour(reading.interval_start, reading.interval_end)
-            );
-          });
-
-          if (valid.length)
-            return {
-              serial,
-              latest: valid
-                .map((reading) => milliseconds(reading.interval_end))
-                .reduce((latest, time) => (time > latest ? time : latest)),
-            };
+        for await (const page of readingPages(key, url, signal, 10, token)) {
+          const latest = latestValidReadingEnd(page);
+          if (latest !== null) return { serial, latest };
         }
       } catch (error) {
         if (signal.aborted || !(error instanceof HttpError) || error.status !== 404) throw error;
@@ -257,17 +369,225 @@ export async function selectMeter(
   return selected.serial;
 }
 
-export interface LoadOptions {
+async function resolveMeterReadings({
+  key,
+  token,
+  point,
+  from,
+  to,
+  signal,
+  now,
+}: {
   key: string;
-  account: string;
+  token?: string;
+  point: MeterPoint;
   from: string;
   to: string;
-  region: string;
+  signal: AbortSignal;
+  now: number;
+}): Promise<{ serial: string; readings: Reading[] }> {
+  signal.throwIfAborted();
+
+  const serials = [...new Set(point.meters.map((meter) => meter.serial_number))].sort();
+
+  if (serials.length === 0)
+    throw new Error('Octopus returned no electricity meter for the registered meter point.');
+
+  if (serials.length === 1) {
+    const readings = await fetchReadings(key, point.mpan, serials[0], from, to, signal, token);
+    return { serial: serials[0], readings };
+  }
+
+  // Fetch the required window for every candidate serial in parallel so active-window
+  // meter selection finishes in one round-trip without discarding fetched readings.
+  const fetched = await Promise.all(
+    serials.map(async (serial) => {
+      try {
+        const readings = await fetchReadings(key, point.mpan, serial, from, to, signal, token);
+        return { serial, readings, latest: latestValidReadingEnd(readings) };
+      } catch (error) {
+        if (signal.aborted || !(error instanceof HttpError) || error.status !== 404) throw error;
+        return { serial, readings: [] as Reading[], latest: null };
+      }
+    }),
+  );
+
+  signal.throwIfAborted();
+
+  const toMs = milliseconds(to);
+  if (toMs >= now) {
+    const selected = fetched.reduce<(typeof fetched)[number] | null>(
+      (best, candidate) =>
+        candidate.latest !== null &&
+        (best === null || best.latest === null || candidate.latest > best.latest)
+          ? candidate
+          : best,
+      null,
+    );
+
+    if (selected) {
+      return { serial: selected.serial, readings: selected.readings };
+    }
+  }
+
+  const serial = await selectMeter(key, point, signal, token);
+  const matched = fetched.find((item) => item.serial === serial);
+  return { serial, readings: matched ? matched.readings : [] };
 }
 
-export interface LoadDependencies {
-  tokenProvider?: KrakenTokenProvider;
-  loadHolidays?: (signal: AbortSignal) => Promise<BankHolidays>;
+export function mergeSpans(spans: readonly ReadingSpan[]): ReadingSpan[] {
+  const valid = spans
+    .filter(([start, end]) => start < end)
+    .sort((a, b) => (a[0] < b[0] ? -1 : a[0] > b[0] ? 1 : a[1] < b[1] ? -1 : a[1] > b[1] ? 1 : 0));
+
+  const merged: ReadingSpan[] = [];
+
+  for (const [start, end] of valid) {
+    const last = merged.at(-1);
+    if (last && start <= last[1]) {
+      merged[decimal(merged.length).minus(1).toNumber()] = [last[0], end > last[1] ? end : last[1]];
+    } else {
+      merged.push([start, end]);
+    }
+  }
+
+  return merged;
+}
+
+export function subtractCoveredSpans({
+  start,
+  end,
+  covered,
+}: {
+  start: number;
+  end: number;
+  covered: readonly ReadingSpan[];
+}): ReadingSpan[] {
+  if (start >= end) return [];
+
+  const merged = mergeSpans(covered);
+  const missing: ReadingSpan[] = [];
+  let cursor = start;
+
+  for (const [covStart, covEnd] of merged) {
+    if (covEnd <= cursor) continue;
+    if (covStart >= end) break;
+    if (covStart > cursor) missing.push([cursor, covStart]);
+    if (covEnd > cursor) cursor = covEnd;
+    if (cursor >= end) break;
+  }
+
+  if (cursor < end) missing.push([cursor, end]);
+  return missing;
+}
+
+export function mergeSpanReadings({
+  existing,
+  incoming,
+  spanStart,
+  spanEnd,
+}: {
+  existing: readonly Reading[];
+  incoming: readonly Reading[];
+  spanStart: number;
+  spanEnd: number;
+}): Reading[] {
+  const kept = existing.filter((reading) => {
+    const start = milliseconds(reading.interval_start);
+    return start < spanStart || start >= spanEnd;
+  });
+
+  const scopedIncoming = incoming.filter((reading) => {
+    const start = milliseconds(reading.interval_start);
+    return start >= spanStart && start < spanEnd;
+  });
+
+  return [...kept, ...scopedIncoming];
+}
+
+export function incrementalSyncSpans({
+  start,
+  end,
+  covered,
+  readings,
+  now,
+}: {
+  start: number;
+  end: number;
+  covered: readonly ReadingSpan[];
+  readings: readonly Reading[];
+  now: number;
+}): ReadingSpan[] {
+  const spans: ReadingSpan[] = [...subtractCoveredSpans({ start, end, covered })];
+
+  const completedEnd = roundHalfHour(now, 'floor');
+  const checkEnd = end < completedEnd ? end : completedEnd;
+  const recentCutoff = Temporal.Instant.fromEpochMilliseconds(now).subtract({
+    milliseconds: RECENT_GAP_LOOKBACK_MS,
+  }).epochMilliseconds;
+  const checkStart = roundHalfHour(start > recentCutoff ? start : recentCutoff, 'ceil');
+
+  if (checkStart < checkEnd) {
+    const occupied = new Set(readings.map((reading) => milliseconds(reading.interval_start)));
+    let earliestMissing: number | null = null;
+
+    for (let time = checkStart; time < checkEnd; time = addMilliseconds(time, HALF_HOUR)) {
+      if (!occupied.has(time)) {
+        earliestMissing = time;
+        break;
+      }
+    }
+
+    if (earliestMissing !== null) {
+      spans.push([earliestMissing, end]);
+    }
+  }
+
+  return mergeSpans(spans);
+}
+
+function isTokenBalanceError(entry: unknown): boolean {
+  const parsed = errorPathSchema.safeParse(entry);
+  if (!parsed.success || !parsed.data.path) return false;
+  const path = parsed.data.path;
+  return (
+    path.length === 3 &&
+    path[0] === 'savingSessions' &&
+    path[1] === 'account' &&
+    path[2] === 'tokenBalance'
+  );
+}
+
+async function fetchSessionsEnvelope({
+  account,
+  token,
+  signal,
+}: {
+  account: string;
+  token: string;
+  signal: AbortSignal;
+}): Promise<{ data: unknown; tokenBalanceError: boolean }> {
+  const envelope = await graphqlEnvelope({
+    url: GRAPHQL,
+    query: SESSION_QUERY,
+    variables: { account },
+    signal,
+    token,
+  });
+
+  if (envelope.errors.length && hasGraphqlAuthError(envelope.errors)) {
+    throw new KrakenAuthError();
+  }
+
+  const nonTokenErrors = envelope.errors.filter((entry) => !isTokenBalanceError(entry));
+  if (nonTokenErrors.length > 0 || !envelope.data) {
+    throw new Error(GRAPHQL_ERROR_MESSAGE);
+  }
+
+  return {
+    data: envelope.data,
+    tokenBalanceError: envelope.errors.length > 0,
+  };
 }
 
 async function fetchAccountContext({
@@ -298,7 +618,7 @@ async function fetchAccountContext({
 
     let hasTopLevelError = false;
     let hasProfileError = false;
-    let hasAgreementsError = false;
+    let hasPropertiesError = false;
 
     for (const entry of envelope.errors) {
       const parsed = errorPathSchema.safeParse(entry);
@@ -308,8 +628,8 @@ async function fetchAccountContext({
         hasTopLevelError = true;
       } else if (path[1] === 'number' || path[1] === 'billingName') {
         hasProfileError = true;
-      } else if (path[1] === 'electricityAgreements') {
-        hasAgreementsError = true;
+      } else if (path[1] === 'properties') {
+        hasPropertiesError = true;
       } else {
         hasTopLevelError = true;
       }
@@ -320,12 +640,12 @@ async function fetchAccountContext({
       .safeParse(envelope.data);
 
     if (!accountContainer.success) {
-      return { profile: null, homeMiniAgreements: { status: 'failed' } };
+      return { profile: null, accountDetails: null, homeMiniAgreements: { status: 'failed' } };
     }
 
     const accountData = accountContainer.data.account;
     if (accountData === null) {
-      return { profile: null, homeMiniAgreements: { status: 'failed' } };
+      return { profile: null, accountDetails: null, homeMiniAgreements: { status: 'failed' } };
     }
 
     let profile: { number: string | null; billingName: string | null } | null = null;
@@ -339,23 +659,47 @@ async function fetchAccountContext({
       }
     }
 
+    let accountDetails: Account | null = null;
     let homeMiniAgreements: HomeMiniAgreements = { status: 'failed' };
-    if (!hasTopLevelError && !hasAgreementsError) {
-      const parsedAgreements = electricityAgreementsSchema.safeParse(
-        accountData.electricityAgreements,
-      );
-      if (parsedAgreements.success) {
-        homeMiniAgreements = { status: 'ready', agreements: parsedAgreements.data };
+
+    if (!hasTopLevelError && !hasPropertiesError) {
+      const parsedProperties = graphqlPropertiesSchema.safeParse(accountData.properties);
+      if (parsedProperties.success) {
+        accountDetails = {
+          properties: parsedProperties.data.map((property) => ({
+            electricity_meter_points: property.electricityMeterPoints.map((mp) => ({
+              mpan: mp.mpan,
+              is_export: mp.direction === 'EXPORT',
+              meters: mp.meters.map((meter) => ({ serial_number: meter.serialNumber })),
+            })),
+          })),
+        };
+
+        const agreements: ElectricityAgreement[] = parsedProperties.data.flatMap((property) =>
+          property.electricityMeterPoints
+            .filter((mp) => mp.direction === 'IMPORT')
+            .map((mp) => ({
+              meterPoint: {
+                mpan: mp.mpan,
+                meters: mp.meters.map((meter) => ({
+                  serialNumber: meter.serialNumber,
+                  smartImportElectricityMeter: meter.smartImportElectricityMeter ?? null,
+                })),
+              },
+            })),
+        );
+
+        homeMiniAgreements = { status: 'ready', agreements };
       }
     }
 
-    return { profile, homeMiniAgreements };
+    return { profile, accountDetails, homeMiniAgreements };
   } catch (error) {
     if (parentSignal.aborted || signal.aborted) throw error;
     if (fromCache && isAuthFailure(error)) throw error;
 
-    // Profile and Home Mini discovery are optional; they must not prevent meter results from loading.
-    return { profile: null, homeMiniAgreements: { status: 'failed' } };
+    // Profile and GraphQL property discovery are optional; REST account lookup remains as fallback.
+    return { profile: null, accountDetails: null, homeMiniAgreements: { status: 'failed' } };
   }
 }
 
@@ -373,18 +717,35 @@ async function optionalDependency<T>(
   }
 }
 
-export interface BaseDatasetResult {
-  dataset: Dataset;
-  homeMiniJob: HomeMiniJob | null;
+function findMeterPoints(details: Account | null, mpan: string) {
+  if (!details) return null;
+
+  const property = details.properties.find((p) =>
+    p.electricity_meter_points.some((m) => m.mpan === mpan),
+  );
+  const imports = property?.electricity_meter_points.find((m) => m.mpan === mpan && !m.is_export);
+
+  if (!imports) return null;
+
+  const exports = property?.electricity_meter_points.filter((m) => m.is_export) ?? [];
+  return { imports, exports };
 }
 
-async function loadBaseWithToken(
-  options: LoadOptions,
-  signal: AbortSignal,
-  deps?: LoadDependencies,
-): Promise<BaseDatasetResult & { token: string }> {
-  const { key, account, from, to, region } = options;
-
+export async function loadAccountSnapshot({
+  key,
+  account,
+  region,
+  signal,
+  tokenProvider,
+  loadHolidays,
+}: {
+  key: string;
+  account: string;
+  region: string;
+  signal: AbortSignal;
+  tokenProvider?: KrakenTokenProvider;
+  loadHolidays?: (signal: AbortSignal) => Promise<BankHolidays>;
+}): Promise<{ snapshot: AccountSnapshot; token: string }> {
   const stageController = new AbortController();
   const onParentAbort = () => stageController.abort(signal.reason);
 
@@ -395,20 +756,23 @@ async function loadBaseWithToken(
   }
 
   let token = '';
-  let rawSessions: unknown;
+  let sessionsResponse: { data: unknown; tokenBalanceError: boolean };
   let accountContext: AccountContextResult;
-  let details: Account;
   let rawHolidays: { available: true; value: BankHolidays } | { available: false };
 
   try {
     const authBranch = withKrakenToken({
       key,
-      tokenProvider: deps?.tokenProvider,
+      tokenProvider,
       signal: stageController.signal,
       run: async (resolvedToken, lease) => {
         token = resolvedToken;
         const [sessionsData, contextData] = await Promise.all([
-          graphql(GRAPHQL, SESSION_QUERY, { account }, stageController.signal, resolvedToken),
+          fetchSessionsEnvelope({
+            account,
+            token: resolvedToken,
+            signal: stageController.signal,
+          }),
           fetchAccountContext({
             account,
             token: resolvedToken,
@@ -421,18 +785,13 @@ async function loadBaseWithToken(
       },
     });
 
-    const holidaysLoader = deps?.loadHolidays ?? fetchBankHolidays;
+    const holidaysLoader = loadHolidays ?? fetchBankHolidays;
     const holidaysBranch = optionalDependency(() => holidaysLoader(stageController.signal), signal);
 
-    const [authResult, accountDetails, holidaysResult] = await Promise.all([
-      authBranch,
-      fetchAccount(key, account, stageController.signal),
-      holidaysBranch,
-    ]);
+    const [authResult, holidaysResult] = await Promise.all([authBranch, holidaysBranch]);
 
-    rawSessions = authResult.sessionsData;
+    sessionsResponse = authResult.sessionsData;
     accountContext = authResult.contextData;
-    details = accountDetails;
     rawHolidays = holidaysResult;
   } catch (error) {
     if (!signal.aborted) stageController.abort(error);
@@ -441,7 +800,7 @@ async function loadBaseWithToken(
     signal.removeEventListener('abort', onParentAbort);
   }
 
-  const data = z
+  const parsedSessions = z
     .object({
       savingSessions: z.object({
         events: z.array(
@@ -463,96 +822,52 @@ async function loadBaseWithToken(
         eventCount: z.number(),
         account: z
           .object({
+            tokenBalance: z.unknown().optional(),
             signedUpMeterPoint: z.object({ mpan: z.string(), gspGroupId: z.string() }).nullable(),
             joinedEvents: z.array(sessionSchema),
           })
           .nullable(),
       }),
     })
-    .parse(rawSessions).savingSessions;
+    .parse(sessionsResponse.data).savingSessions;
 
-  if (!data.account?.signedUpMeterPoint)
+  if (!parsedSessions.account?.signedUpMeterPoint)
     throw new Error(
       'No electricity meter is registered for Saving Sessions. Join Octoplus with a smart meter sending half-hourly readings.',
     );
 
-  const mpan = data.account.signedUpMeterPoint.mpan;
+  const mpan = parsedSessions.account.signedUpMeterPoint.mpan;
 
-  const property = details.properties.find((p) =>
-    p.electricity_meter_points.some((m) => m.mpan === mpan),
-  );
+  let points = findMeterPoints(accountContext.accountDetails, mpan);
+  if (!points) {
+    const restAccount = tokenProvider
+      ? await withKrakenToken({
+          key,
+          tokenProvider,
+          signal,
+          run: (resolvedToken) => {
+            token = resolvedToken;
+            return fetchAccount(key, account, signal, resolvedToken);
+          },
+        })
+      : await fetchAccount(key, account, signal, token);
+    points = findMeterPoints(restAccount, mpan);
+  }
 
-  const imports = property?.electricity_meter_points.find((m) => m.mpan === mpan && !m.is_export);
-  const exports = property?.electricity_meter_points.filter((m) => m.is_export) ?? [];
-
-  if (!imports) throw new Error('Could not identify the registered import meter point.');
+  if (!points) throw new Error('Could not identify the registered import meter point.');
 
   const selectedRegion =
-    region === 'auto' ? inferHolidayRegion(data.account.signedUpMeterPoint.gspGroupId) : region;
-
-  const baselineIssues: BaselineIssue[] = [];
+    region === 'auto'
+      ? (inferHolidayRegion(parsedSessions.account.signedUpMeterPoint.gspGroupId) ?? undefined)
+      : region;
 
   const holidays =
     rawHolidays.available && selectedRegion
       ? rawHolidays.value[selectedRegion]?.events.map((e) => e.date)
       : undefined;
 
-  if (!holidays) baselineIssues.push('holidays');
-
-  const start = midnight(from);
-  const end = midnight(to).add({ days: 1 });
-  const historyStart = start.subtract({ days: 60 }).toInstant().toString();
-
-  const [importMeter, linkedExport] = await Promise.all([
-    (async () => {
-      const serial = await selectMeter(key, imports, signal);
-
-      const readings = await fetchReadings(
-        key,
-        mpan,
-        serial,
-        historyStart,
-        end.toInstant().toString(),
-        signal,
-      );
-
-      return { serial, readings };
-    })(),
-    optionalDependency(async () => {
-      if (exports.length === 0) return null;
-      if (exports.length !== 1) throw new Error('Ambiguous export meter points.');
-
-      const serial = await selectMeter(key, exports[0], signal);
-
-      const readings = await fetchReadings(
-        key,
-        exports[0].mpan,
-        serial,
-        historyStart,
-        end.toInstant().toString(),
-        signal,
-      );
-
-      return { serial, readings };
-    }, signal),
-  ]);
-
-  const homeMiniPlan = planHomeMiniFallback({
-    agreements: accountContext.homeMiniAgreements,
-    mpan,
-    serial: importMeter.serial,
-    from: historyStart,
-    to: end.toInstant().toString(),
-    readings: importMeter.readings,
-  });
-
-  if (!linkedExport.available) baselineIssues.push('exports');
-  // The API count establishes completeness; the oldest event is not a coverage boundary.
-  if (data.events.length !== data.eventCount) baselineIssues.push('event-history');
-
   const eventDays = new Set<string>();
-
-  for (const event of [...data.events, ...data.account.joinedEvents]) {
+  for (const event of [...parsedSessions.events, ...parsedSessions.account.joinedEvents]) {
     for (
       let d = local(event.startAt).startOfDay();
       d.epochMilliseconds < milliseconds(event.endAt);
@@ -562,42 +877,381 @@ async function loadBaseWithToken(
   }
 
   const eventRates = new Map(
-    data.events.map((event) => [event.id, event.rewardPerKwhInOctoPoints]),
+    parsedSessions.events.map((event) => [event.id, event.rewardPerKwhInOctoPoints]),
   );
+
+  const joinedEvents: Session[] = parsedSessions.account.joinedEvents.map((session) => ({
+    ...session,
+    rewardPerKwhInOctoPoints: eventRates.get(session.eventId) ?? null,
+  }));
+
+  const parsedTokenBalance = sessionsResponse.tokenBalanceError
+    ? null
+    : tokenBalanceSchema.safeParse(parsedSessions.account.tokenBalance);
+
+  const happyHourTokens =
+    parsedTokenBalance && parsedTokenBalance.success ? parsedTokenBalance.data : null;
 
   const profile = accountContext.profile;
 
   return {
-    dataset: {
-      sessions: data.account.joinedEvents
-        .filter(
-          (s) =>
-            milliseconds(s.startAt) >= start.epochMilliseconds &&
-            milliseconds(s.startAt) < end.epochMilliseconds,
-        )
-        .map((session) => ({
-          ...session,
-          rewardPerKwhInOctoPoints: eventRates.get(session.eventId) ?? null,
-        })),
-      eventDays: [...eventDays],
-      imports: importMeter.readings,
-      exports: linkedExport.available ? (linkedExport.value?.readings ?? null) : [],
-      holidays: holidays ?? [],
-      baselineIssues,
-      warnings: homeMiniPlan.status === 'failed' ? [HOME_MINI_WARNING] : [],
-      fetchedAt: Temporal.Now.instant().toString(),
+    snapshot: {
       mpan,
       accountNumber: profile?.number?.trim() || account,
       accountHolderName: profile?.billingName?.trim() || null,
+      selectedRegion,
+      holidayRegionSource: region === 'auto' ? 'Octopus grid supply point' : 'Manual override',
+      holidays: holidays ?? [],
+      holidaysAvailable: Boolean(holidays),
+      eventDays: [...eventDays],
+      // The API count establishes completeness; the oldest event is not a coverage boundary.
+      eventHistoryIncomplete: parsedSessions.events.length !== parsedSessions.eventCount,
+      joinedEvents,
+      importPoint: points.imports,
+      exportPoints: points.exports,
+      homeMiniAgreements: accountContext.homeMiniAgreements,
+      happyHourTokens,
+      fetchedAt: Temporal.Now.instant().toString(),
+    },
+    token,
+  };
+}
+
+export function requiredHistoryWindow({
+  snapshot,
+  from,
+  to,
+}: {
+  snapshot: AccountSnapshot;
+  from: string;
+  to: string;
+}): {
+  historyStart: string;
+  end: string;
+  sessions: Session[];
+  priorityDays: Set<string>;
+} {
+  const start = midnight(from);
+  const endZdt = midnight(to).add({ days: 1 });
+  const sessions = snapshot.joinedEvents.filter(
+    (session) =>
+      milliseconds(session.startAt) >= start.epochMilliseconds &&
+      milliseconds(session.startAt) < endZdt.epochMilliseconds,
+  );
+
+  const excluded = new Set(snapshot.eventDays);
+  const holidays = new Set(snapshot.holidays);
+  let earliestDate = from;
+  const priorityDays = new Set<string>();
+
+  for (const session of sessions) {
+    for (
+      let t = milliseconds(session.startAt);
+      t < milliseconds(session.endAt);
+      t = addMilliseconds(t, HALF_HOUR)
+    ) {
+      priorityDays.add(instantString(t).slice(0, 10));
+    }
+
+    if (isHappyHour(session)) continue;
+
+    for (const refDate of referenceDays(session, excluded, holidays)) {
+      if (refDate < earliestDate) earliestDate = refDate;
+      const refStart = midnight(refDate).epochMilliseconds;
+      const refEnd = midnight(refDate).add({ days: 1 }).epochMilliseconds;
+      priorityDays.add(instantString(refStart).slice(0, 10));
+      priorityDays.add(instantString(addMilliseconds(refEnd, -1)).slice(0, 10));
+    }
+  }
+
+  return {
+    historyStart: midnight(earliestDate).toInstant().toString(),
+    end: endZdt.toInstant().toString(),
+    sessions,
+    priorityDays,
+  };
+}
+
+export function assembleDataset({
+  snapshot,
+  from,
+  to,
+  importMeter,
+  exportMeter,
+  now,
+}: {
+  snapshot: AccountSnapshot;
+  from: string;
+  to: string;
+  importMeter: MeterReadingCache;
+  exportMeter: ExportMeterCache;
+  now?: number;
+}): BaseDatasetResult {
+  const { historyStart, end, sessions, priorityDays } = requiredHistoryWindow({
+    snapshot,
+    from,
+    to,
+  });
+
+  const baselineIssues: BaselineIssue[] = [];
+  if (!snapshot.holidaysAvailable) baselineIssues.push('holidays');
+  if (exportMeter.status === 'failed') baselineIssues.push('exports');
+  if (snapshot.eventHistoryIncomplete) baselineIssues.push('event-history');
+
+  const homeMiniPlan = planHomeMiniFallback({
+    agreements: snapshot.homeMiniAgreements,
+    mpan: snapshot.mpan,
+    serial: importMeter.serial,
+    from: historyStart,
+    to: end,
+    readings: importMeter.readings,
+    priorityDays,
+    now,
+  });
+
+  return {
+    dataset: {
+      sessions,
+      eventDays: snapshot.eventDays,
+      imports: importMeter.readings,
+      exports:
+        exportMeter.status === 'ready'
+          ? exportMeter.readings
+          : exportMeter.status === 'none'
+            ? null
+            : [],
+      holidays: snapshot.holidays,
+      baselineIssues,
+      warnings: homeMiniPlan.status === 'failed' ? [HOME_MINI_WARNING] : [],
+      fetchedAt: snapshot.fetchedAt,
+      mpan: snapshot.mpan,
+      accountNumber: snapshot.accountNumber,
+      accountHolderName: snapshot.accountHolderName,
       meterSerials: {
         import: importMeter.serial,
-        export: linkedExport.available ? (linkedExport.value?.serial ?? null) : null,
+        export: exportMeter.status === 'ready' ? exportMeter.serial : null,
       },
-      holidayRegion: selectedRegion ?? undefined,
-      holidayRegionSource: region === 'auto' ? 'Octopus grid supply point' : 'Manual override',
+      holidayRegion: snapshot.selectedRegion,
+      holidayRegionSource: snapshot.holidayRegionSource,
     },
     homeMiniJob: homeMiniPlan.status === 'ready' ? homeMiniPlan.job : null,
-    token,
+  };
+}
+
+async function fetchMissingSpansForMeter({
+  key,
+  token,
+  mpan,
+  existing,
+  startMs,
+  endMs,
+  incremental,
+  signal,
+  now,
+}: {
+  key: string;
+  token?: string;
+  mpan: string;
+  existing: MeterReadingCache;
+  startMs: number;
+  endMs: number;
+  incremental: boolean;
+  signal: AbortSignal;
+  now: number;
+}): Promise<MeterReadingCache> {
+  const spans = incremental
+    ? incrementalSyncSpans({
+        start: startMs,
+        end: endMs,
+        covered: existing.covered,
+        readings: existing.readings,
+        now,
+      })
+    : subtractCoveredSpans({ start: startMs, end: endMs, covered: existing.covered });
+
+  if (spans.length === 0) return existing;
+
+  const fetched = await Promise.all(
+    spans.map(async ([spanStart, spanEnd]) => ({
+      spanStart,
+      spanEnd,
+      readings: await fetchReadings(
+        key,
+        mpan,
+        existing.serial,
+        instantString(spanStart),
+        instantString(spanEnd),
+        signal,
+        token,
+      ),
+    })),
+  );
+
+  let readings = existing.readings;
+  const newSpans: ReadingSpan[] = [...existing.covered];
+
+  for (const part of fetched) {
+    readings = mergeSpanReadings({
+      existing: readings,
+      incoming: part.readings,
+      spanStart: part.spanStart,
+      spanEnd: part.spanEnd,
+    });
+    newSpans.push([part.spanStart, part.spanEnd]);
+  }
+
+  return {
+    serial: existing.serial,
+    readings,
+    covered: mergeSpans(newSpans),
+  };
+}
+
+export async function loadRangeReadings({
+  key,
+  snapshot,
+  from,
+  to,
+  signal,
+  tokenProvider,
+  initialToken,
+  existingImport,
+  existingExport,
+  incremental = false,
+  now = Temporal.Now.instant().epochMilliseconds,
+}: {
+  key: string;
+  snapshot: AccountSnapshot;
+  from: string;
+  to: string;
+  signal: AbortSignal;
+  tokenProvider?: KrakenTokenProvider;
+  initialToken?: string;
+  existingImport?: MeterReadingCache | null;
+  existingExport?: ExportMeterCache | null;
+  incremental?: boolean;
+  now?: number;
+}): Promise<RangeReadingsResult> {
+  const { historyStart, end } = requiredHistoryWindow({ snapshot, from, to });
+  const startMs = milliseconds(historyStart);
+  const endMs = milliseconds(end);
+
+  const importSerialStillListed =
+    existingImport &&
+    snapshot.importPoint.meters.some((meter) => meter.serial_number === existingImport.serial);
+
+  const exportPoint = snapshot.exportPoints.length === 1 ? snapshot.exportPoints[0] : null;
+  const exportSerialStillListed =
+    exportPoint &&
+    existingExport?.status === 'ready' &&
+    exportPoint.meters.some((meter) => meter.serial_number === existingExport.serial);
+
+  const runWithToken = async (activeToken: string) => {
+    const [importMeter, exportMeter] = await Promise.all([
+      (async (): Promise<MeterReadingCache> => {
+        if (importSerialStillListed && existingImport) {
+          return fetchMissingSpansForMeter({
+            key,
+            token: activeToken,
+            mpan: snapshot.mpan,
+            existing: existingImport,
+            startMs,
+            endMs,
+            incremental,
+            signal,
+            now,
+          });
+        }
+
+        const resolved = await resolveMeterReadings({
+          key,
+          token: activeToken,
+          point: snapshot.importPoint,
+          from: historyStart,
+          to: end,
+          signal,
+          now,
+        });
+
+        return {
+          serial: resolved.serial,
+          readings: resolved.readings,
+          covered: [[startMs, endMs]],
+        };
+      })(),
+      optionalDependency<ExportMeterCache>(async () => {
+        if (snapshot.exportPoints.length === 0) return { status: 'none' };
+        if (snapshot.exportPoints.length !== 1 || !exportPoint)
+          throw new Error('Ambiguous export meter points.');
+
+        if (exportSerialStillListed && existingExport?.status === 'ready') {
+          const updated = await fetchMissingSpansForMeter({
+            key,
+            token: activeToken,
+            mpan: exportPoint.mpan,
+            existing: existingExport,
+            startMs,
+            endMs,
+            incremental,
+            signal,
+            now,
+          });
+          return { status: 'ready', ...updated };
+        }
+
+        const resolved = await resolveMeterReadings({
+          key,
+          token: activeToken,
+          point: exportPoint,
+          from: historyStart,
+          to: end,
+          signal,
+          now,
+        });
+
+        return {
+          status: 'ready',
+          serial: resolved.serial,
+          readings: resolved.readings,
+          covered: [[startMs, endMs]],
+        };
+      }, signal).then((result): ExportMeterCache =>
+        result.available ? result.value : { status: 'failed' },
+      ),
+    ]);
+
+    return { importMeter, exportMeter, token: activeToken };
+  };
+
+  const result = tokenProvider
+    ? await withKrakenToken({
+        key,
+        tokenProvider,
+        signal,
+        run: (resolvedToken) => runWithToken(resolvedToken),
+      })
+    : initialToken
+      ? await runWithToken(initialToken)
+      : await withKrakenToken({
+          key,
+          signal,
+          run: (resolvedToken) => runWithToken(resolvedToken),
+        });
+
+  const assembled = assembleDataset({
+    snapshot,
+    from,
+    to,
+    importMeter: result.importMeter,
+    exportMeter: result.exportMeter,
+    now,
+  });
+
+  return {
+    ...assembled,
+    importMeter: result.importMeter,
+    exportMeter: result.exportMeter,
+    token: result.token,
   };
 }
 
@@ -606,8 +1260,27 @@ export async function loadBaseDataset(
   signal: AbortSignal,
   deps?: LoadDependencies,
 ): Promise<BaseDatasetResult> {
-  const { dataset, homeMiniJob } = await loadBaseWithToken(options, signal, deps);
-  return { dataset, homeMiniJob };
+  const { snapshot, token } = await loadAccountSnapshot({
+    key: options.key,
+    account: options.account,
+    region: options.region,
+    signal,
+    tokenProvider: deps?.tokenProvider,
+    loadHolidays: deps?.loadHolidays,
+  });
+
+  const result = await loadRangeReadings({
+    key: options.key,
+    snapshot,
+    from: options.from,
+    to: options.to,
+    signal,
+    tokenProvider: deps?.tokenProvider,
+    initialToken: token,
+    now: deps?.now,
+  });
+
+  return { dataset: result.dataset, homeMiniJob: result.homeMiniJob };
 }
 
 export async function loadDataset(
@@ -615,18 +1288,36 @@ export async function loadDataset(
   signal: AbortSignal,
   deps?: LoadDependencies,
 ): Promise<Dataset> {
-  const { dataset, homeMiniJob, token } = await loadBaseWithToken(options, signal, deps);
+  const { snapshot, token } = await loadAccountSnapshot({
+    key: options.key,
+    account: options.account,
+    region: options.region,
+    signal,
+    tokenProvider: deps?.tokenProvider,
+    loadHolidays: deps?.loadHolidays,
+  });
 
-  if (!homeMiniJob) return dataset;
+  const result = await loadRangeReadings({
+    key: options.key,
+    snapshot,
+    from: options.from,
+    to: options.to,
+    signal,
+    tokenProvider: deps?.tokenProvider,
+    initialToken: token,
+    now: deps?.now,
+  });
+
+  if (!result.homeMiniJob) return result.dataset;
 
   const homeMini = await fetchHomeMiniTelemetry({
-    deviceId: homeMiniJob.deviceId,
-    windows: homeMiniJob.windows,
-    token,
+    deviceId: result.homeMiniJob.deviceId,
+    windows: result.homeMiniJob.windows,
+    token: result.token,
     key: options.key,
     tokenProvider: deps?.tokenProvider,
     signal,
   });
 
-  return applyHomeMiniResult(dataset, homeMini);
+  return applyHomeMiniResult(result.dataset, homeMini);
 }

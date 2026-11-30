@@ -108,21 +108,24 @@ export async function connectedAccount({
               account: {
                 number: 'A-TEST',
                 billingName: 'Example Account Holder With A Longer Name',
-                electricityAgreements: homeMini
-                  ? [
+                properties: [
+                  {
+                    electricityMeterPoints: [
                       {
-                        meterPoint: {
-                          mpan: '123',
-                          meters: [
-                            {
-                              serialNumber: 'SYNTHETIC',
-                              smartImportElectricityMeter: { deviceId: 'mini-test' },
-                            },
-                          ],
-                        },
+                        mpan: '123',
+                        direction: 'IMPORT',
+                        meters: [
+                          {
+                            serialNumber: 'SYNTHETIC',
+                            smartImportElectricityMeter: homeMini
+                              ? { deviceId: 'mini-test' }
+                              : null,
+                          },
+                        ],
                       },
-                    ]
-                  : [],
+                    ],
+                  },
+                ],
               },
             },
           },
@@ -185,6 +188,7 @@ export async function connectedAccount({
             ],
             eventCount: decimal(sessions.length).plus(1).toNumber(),
             account: {
+              tokenBalance: 3,
               signedUpMeterPoint: { mpan: '123', gspGroupId: '_A' },
               joinedEvents: sessions,
             },

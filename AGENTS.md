@@ -90,12 +90,14 @@ complexity proportional. Rules apply to all contributors, code, tests, and tooli
 ## Account safety
 
 - Keep credentials and personal account data out of logs, raw error messages, query keys, public
-  HTML, committed fixtures, screenshots, and recordings. Results and readings stay in memory.
-- Any backend, analytics, persistent readings, credential-storage change, or write operation
-  requires an explicit product decision in [docs/ADR.md](docs/ADR.md).
+  HTML, committed fixtures, screenshots, and recordings. Browser-local IndexedDB caching of
+  snapshots and readings follows ADR-004 (keyed by account-number hash, never storing API keys or
+  tokens) and must be cleared on account switch or forget.
+- Any backend, analytics, credential-storage change, or write operation requires an explicit
+  product decision in [docs/ADR.md](docs/ADR.md).
 - Account changes clear account-scoped data and cancel in-flight work. Forgetting disconnects and
-  clears memory even if storage removal fails; attempt all removals and surface storage errors.
-  Late responses must never restore stale or previous-account results.
+  clears memory even if storage removal fails; attempt all removals (credentials and local cache)
+  and surface storage errors. Late responses must never restore stale or previous-account results.
 
 ## Requests, cancellation, and security
 
@@ -103,8 +105,9 @@ complexity proportional. Rules apply to all contributors, code, tests, and tooli
   than converting them to warnings or partial results. Clean up effects, subscriptions, and timers
   under React Strict Mode.
 - Encode path parameters and constrain authenticated pagination (host prefix, loop detection, max
-  pages). Keep retries/refreshes deliberate; keep Home Mini requests sequential and retain partial
-  successful days on failure; avoid background fetch or retry storms.
+  pages). Keep retries/refreshes deliberate; bound Home Mini telemetry concurrency (up to 3
+  concurrent UTC days, stopping further batches on failure while retaining partial successful days);
+  avoid background retry storms.
 - Preserve production CSP, bundled scripts/fonts, and restricted network origins. Keep GitHub
   Actions pinned to commit SHAs, permissions minimal, `persist-credentials: false`, and Playwright
   package/container versions aligned.
