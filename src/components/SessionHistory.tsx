@@ -12,6 +12,7 @@ import {
 } from '../domain/session';
 import { sessionOutcome, type SessionOutcome } from '../domain/outcome';
 import { SessionDetails, type DetailTab } from './SessionDetails';
+import { HappyHourBooking, type HappyHourBookingProps } from './HappyHourBooking';
 import { ProvisionalIndicator } from './ProvisionalIndicator';
 import { Tooltip } from './Tooltip';
 import { OctopointsValue } from './OctopointsValue';
@@ -185,6 +186,7 @@ export function SessionHistory({
   totals,
   happyHourTokens,
   happyHourTokensLoading = false,
+  happyHourBooking,
 }: {
   results: Calculation[];
   type: SessionType;
@@ -192,6 +194,7 @@ export function SessionHistory({
   totals?: SessionTotals;
   happyHourTokens?: number | null;
   happyHourTokensLoading?: boolean;
+  happyHourBooking?: HappyHourBookingProps;
 }) {
   const id = useId(),
     [expanded, setExpanded] = useState<Set<number>>(() => new Set());
@@ -274,6 +277,7 @@ export function SessionHistory({
         ))}
       </div>
       <div role="tabpanel" id={id + '-panel'} aria-labelledby={id + '-' + type} tabIndex={0}>
+        {happy && happyHourBooking && <HappyHourBooking {...happyHourBooking} />}
         {totals && results.length > 0 && <SessionOverview totals={totals} type={type} />}
         {phone ? (
           <MobileResults

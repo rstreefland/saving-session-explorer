@@ -22,6 +22,8 @@
   --shadow: light-dark(0 18px 54px #3b29451a, 0 20px 60px #0006);
   --radius: 14px;
   --radius-small: 9px;
+  --results-primary-size: 14px;
+  --results-secondary-size: 12px;
 }
 
 :root[data-theme='light'] {

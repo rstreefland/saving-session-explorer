@@ -156,6 +156,51 @@ export async function connectedAccount({
     }
     throw new Error('Unexpected browser fixture meter request');
   });
+  let tokenBalance = 3;
+  const bookedHappyHourIds = new Set<number>([101]);
+  const upcomingHappyHours = [
+    {
+      id: 101,
+      code: 'SYNTH_WHH_SAT_13',
+      startAt: '2026-11-07T13:00:00Z',
+      endAt: '2026-11-07T14:00:00Z',
+      status: 'UPCOMING',
+      eventType: 'WEEKEND_HAPPY_HOUR',
+      tokenCost: 2,
+      capacityStatus: 'AVAILABLE',
+    },
+    {
+      id: 102,
+      code: 'SYNTH_WHH_SAT_14',
+      startAt: '2026-11-07T14:00:00Z',
+      endAt: '2026-11-07T15:00:00Z',
+      status: 'UPCOMING',
+      eventType: 'WEEKEND_HAPPY_HOUR',
+      tokenCost: 2,
+      capacityStatus: 'LOW',
+    },
+    {
+      id: 104,
+      code: 'SYNTH_WHH_SAT_15',
+      startAt: '2026-11-07T15:00:00Z',
+      endAt: '2026-11-07T16:00:00Z',
+      status: 'UPCOMING',
+      eventType: 'WEEKEND_HAPPY_HOUR',
+      tokenCost: 2,
+      capacityStatus: 'FULL',
+    },
+    {
+      id: 103,
+      code: 'SYNTH_WHH_SUN_13',
+      startAt: '2026-11-08T13:00:00Z',
+      endAt: '2026-11-08T14:00:00Z',
+      status: 'UPCOMING',
+      eventType: 'WEEKEND_HAPPY_HOUR',
+      tokenCost: 3,
+      capacityStatus: 'AVAILABLE',
+    },
+  ];
+
   await page.route('https://api.backend.octopus.energy/**', (route) => {
     if (
       new URL(route.request().url()).pathname !== '/v1/graphql/' ||
@@ -166,7 +211,73 @@ export async function connectedAccount({
     const operation = operationName(route);
     if (operation === 'HappyHourTokens') {
       return route.fulfill({
-        json: { data: { savingSessions: { account: { tokenBalance: 3 } } } },
+        json: {
+          data: {
+            savingSessions: {
+              account: { tokenBalance },
+            },
+          },
+        },
+      });
+    }
+    if (operation === 'HappyHourSlots') {
+      return route.fulfill({
+        json: {
+          data: {
+            savingSessions: {
+              events: upcomingHappyHours,
+              account: {
+                tokenBalance,
+                joinedEvents: [...bookedHappyHourIds].map((eventId) => ({ eventId })),
+              },
+            },
+          },
+        },
+      });
+    }
+    if (operation === 'BookHappyHour') {
+      const payload = z
+        .object({ variables: z.object({ input: z.object({ eventCode: z.string() }) }) })
+        .parse(route.request().postDataJSON());
+      const slot = upcomingHappyHours.find(
+        (item) => item.code === payload.variables.input.eventCode,
+      );
+      if (!slot) throw new Error('Unknown Happy Hour eventCode in browser fixture');
+      bookedHappyHourIds.add(slot.id);
+      tokenBalance = decimal(tokenBalance).minus(slot.tokenCost).toNumber();
+      return route.fulfill({
+        json: {
+          data: {
+            bookSavingSessionsWeekendHappyHourEvent: {
+              bookedEvent: {
+                eventId: slot.id,
+                startAt: slot.startAt,
+                endAt: slot.endAt,
+                eventType: slot.eventType,
+              },
+            },
+          },
+        },
+      });
+    }
+    if (operation === 'CancelHappyHour') {
+      const payload = z
+        .object({ variables: z.object({ input: z.object({ eventCode: z.string() }) }) })
+        .parse(route.request().postDataJSON());
+      const slot = upcomingHappyHours.find(
+        (item) => item.code === payload.variables.input.eventCode,
+      );
+      if (!slot) throw new Error('Unknown Happy Hour eventCode in browser fixture');
+      bookedHappyHourIds.delete(slot.id);
+      tokenBalance = decimal(tokenBalance).plus(slot.tokenCost).toNumber();
+      return route.fulfill({
+        json: {
+          data: {
+            cancelSavingSessionsWeekendHappyHourBooking: {
+              accountNumber: 'A-TEST',
+            },
+          },
+        },
       });
     }
     if (operation !== 'Sessions') throw new Error('Unexpected browser fixture session operation');
