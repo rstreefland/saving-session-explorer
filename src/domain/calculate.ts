@@ -222,6 +222,17 @@ export function calculateAll(data: Dataset, indexed?: IndexedDatasetReadings): C
     const slots: Calculation['slots'] = [];
     let ambiguousClockTime = false;
     let provisional = false;
+    let missingExportWithMini = false;
+    let missingExportOnly = false;
+    const hasExportBlocker = blockers.includes('exports');
+
+    const recordMissingExport = (time: number) => {
+      if (happyHour || hasExportBlocker || exports === null) return;
+      if (imports.get(time) == null || exports.get(time) != null) return;
+
+      if (miniTimes.has(time)) missingExportWithMini = true;
+      else missingExportOnly = true;
+    };
 
     if (!unsupported)
       for (
@@ -229,7 +240,6 @@ export function calculateAll(data: Dataset, indexed?: IndexedDatasetReadings): C
         time.epochMilliseconds < end.epochMilliseconds;
         time = time.add({ minutes: 30 })
       ) {
-        if (miniTimes.has(time.epochMilliseconds)) provisional = true;
         const slotTime = time.toPlainTime();
         const unambiguous = referenceTime(time.toPlainDate().toString(), slotTime) !== null;
         const references = days.map((date) => {
@@ -238,6 +248,7 @@ export function calculateAll(data: Dataset, indexed?: IndexedDatasetReadings): C
           if (target === null || !unambiguous) ambiguousClockTime = true;
 
           const value = target !== null && unambiguous ? read(target) : null;
+          if (value === null && target !== null && unambiguous) recordMissingExport(target);
           const referenceProvisional =
             value !== null && target !== null && unambiguous && miniTimes.has(target);
 
@@ -248,13 +259,18 @@ export function calculateAll(data: Dataset, indexed?: IndexedDatasetReadings): C
 
         const complete =
           references.length === referenceCount && references.every((r) => r.value !== null);
+        const actual = happyHour
+          ? (imports.get(time.epochMilliseconds) ?? null)
+          : read(time.epochMilliseconds);
+        if (actual === null) recordMissingExport(time.epochMilliseconds);
+        const actualProvisional = actual !== null && miniTimes.has(time.epochMilliseconds);
+
+        if (actualProvisional) provisional = true;
 
         slots.push({
           start: iso(time),
-          actualProvisional: miniTimes.has(time.epochMilliseconds),
-          actual: happyHour
-            ? (imports.get(time.epochMilliseconds) ?? null)
-            : read(time.epochMilliseconds),
+          actualProvisional,
+          actual,
           baseline: complete
             ? (total(references.map((r) => r.value))?.div(references.length) ?? null)
             : null,
@@ -278,6 +294,15 @@ export function calculateAll(data: Dataset, indexed?: IndexedDatasetReadings): C
     if (!missingReference.isZero())
       issues.push(
         `${missingReference} baseline half-hour reading(s) missing, invalid or ambiguous at a clock change.`,
+      );
+
+    if (missingExportWithMini)
+      issues.push(
+        'Export readings are missing or invalid. Home Mini provides import readings only, so Power down and Power up estimates still need standard export readings.',
+      );
+    else if (missingExportOnly)
+      issues.push(
+        'Export readings are missing or invalid. Power down and Power up estimates need both import and export readings.',
       );
 
     const baseline = total(slots.map((slot) => slot.baseline));
@@ -314,7 +339,7 @@ export function calculateAll(data: Dataset, indexed?: IndexedDatasetReadings): C
 
     return {
       session,
-      provisional,
+      provisional: complete && provisional,
       slots,
       days,
       issues,
