@@ -26,7 +26,7 @@ describe('createKrakenTokenProvider', () => {
     expect(await provider.getToken(signal)).toEqual({ token: 'jwt-1', fromCache: true });
     expect(fetch).toHaveBeenCalledTimes(1);
 
-    vi.spyOn(Temporal.Now, 'instant').mockReturnValue(baseInstant.add({ minutes: 5 }));
+    vi.spyOn(Temporal.Now, 'instant').mockReturnValue(baseInstant.add({ minutes: 45 }));
 
     expect(await provider.getToken(signal)).toEqual({ token: 'jwt-2', fromCache: false });
     expect(fetch).toHaveBeenCalledTimes(2);

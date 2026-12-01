@@ -5,7 +5,9 @@ import { skipToken, useQuery, useQueryClient } from '@tanstack/react-query';
 import { fetchHappyHourTokens } from '../api/happyHourTokens';
 import {
   fetchBankHolidays,
-  loadBaseDataset,
+  loadAccountSnapshot,
+  loadRangeDataset,
+  type AccountSnapshot,
   type loadDataset,
   type LoadOptions,
 } from '../api/client';
@@ -35,17 +37,43 @@ interface CachedBankHolidays {
   expiresAt: Temporal.Instant;
 }
 
+interface LoadedAccount {
+  snapshot: AccountSnapshot;
+  revision: string;
+}
+
 interface LoadedBase {
   dataset: Dataset;
   homeMiniJob: HomeMiniJob | null;
-  revision: number;
+  revision: string;
 }
 
 const HOLIDAYS_TTL_HOURS = 1;
+const ACCOUNT_STALE_MS = 300_000;
 
-const queryKey = (request: Request | null) =>
+let fallbackRevisionCounter = 0;
+
+function createRevisionId(): string {
+  const randomUuid = globalThis.crypto?.randomUUID?.();
+  if (randomUuid) return randomUuid;
+
+  fallbackRevisionCounter = decimal(fallbackRevisionCounter).plus(1).toNumber();
+  return `${Temporal.Now.instant().epochMilliseconds}-${fallbackRevisionCounter}`;
+}
+
+const accountKey = (request: Request | null) =>
+  request ? ['account', request.scope, request.options.region] : ['account', 'idle'];
+
+const rangeKey = (request: Request | null, accountRevision: string) =>
   request
-    ? ['sessions', request.scope, request.options.region, request.options.from, request.options.to]
+    ? [
+        'sessions',
+        request.scope,
+        request.options.region,
+        request.options.from,
+        request.options.to,
+        accountRevision,
+      ]
     : ['sessions', 'idle'];
 
 /** Credentials live in closures, never query keys or persisted caches. */
@@ -72,7 +100,6 @@ export function useSessionData(
   }
 
   const nextScope = useRef(request ? 1 : 0);
-  const nextRevision = useRef(0);
   const activeScope = useRef<number | null>(request ? request.scope : null);
 
   useEffect(
@@ -82,56 +109,120 @@ export function useSessionData(
     [],
   );
 
+  const accountQuery = useQuery<LoadedAccount>({
+    queryKey: accountKey(request),
+    enabled: !load && request !== null,
+    staleTime: ACCOUNT_STALE_MS,
+    queryFn:
+      !load && request
+        ? async ({ signal }) => {
+            const revision = createRevisionId();
+            const requestScope = request.scope;
+            const tokenProvider =
+              identity.current?.scope === requestScope ? identity.current.tokenProvider : undefined;
+
+            const { snapshot } = await loadAccountSnapshot({
+              key: request.options.key,
+              account: request.options.account,
+              region: request.options.region,
+              signal,
+              tokenProvider,
+              loadHolidays: (holidaySignal) => {
+                holidaySignal.throwIfAborted();
+                const cached = client.getQueryData<CachedBankHolidays>(['bank-holidays']);
+                if (
+                  cached &&
+                  Temporal.Instant.compare(Temporal.Now.instant(), cached.expiresAt) < 0
+                ) {
+                  return Promise.resolve(cached.value);
+                }
+
+                return fetchBankHolidays(holidaySignal).then((value) => {
+                  if (!holidaySignal.aborted && activeScope.current === requestScope) {
+                    client.setQueryData<CachedBankHolidays>(['bank-holidays'], {
+                      value,
+                      expiresAt: Temporal.Now.instant().add({ hours: HOLIDAYS_TTL_HOURS }),
+                    });
+                  }
+                  return value;
+                });
+              },
+            });
+
+            return { snapshot, revision };
+          }
+        : skipToken,
+  });
+
+  const loadedAccount = !load && request ? (accountQuery.data ?? null) : null;
+  const rangeAccountRevision = load ? 'custom' : (loadedAccount?.revision ?? 'pending');
+
   const query = useQuery<LoadedBase>({
-    queryKey: queryKey(request),
-    enabled: request !== null,
+    queryKey: rangeKey(request, rangeAccountRevision),
+    enabled:
+      request !== null &&
+      (Boolean(load) ||
+        (loadedAccount !== null && !accountQuery.isFetching && !accountQuery.isError)),
+    placeholderData: (previousData, previousQuery) => {
+      if (!request || !previousQuery) return undefined;
+      const previousKey = previousQuery.queryKey;
+      return previousKey[0] === 'sessions' &&
+        previousKey[1] === request.scope &&
+        previousKey[2] === request.options.region &&
+        previousKey[3] === request.options.from &&
+        previousKey[4] === request.options.to
+        ? previousData
+        : undefined;
+    },
     queryFn: request
-      ? ({ signal }) => {
-          const revision = (nextRevision.current = decimal(nextRevision.current)
-            .plus(1)
-            .toNumber());
+      ? async ({ signal }) => {
+          const revision = createRevisionId();
 
           if (load) {
-            return load(request.options, signal).then((dataset) => ({
-              dataset,
-              homeMiniJob: null,
-              revision,
-            }));
+            const dataset = await load(request.options, signal);
+            return { dataset, homeMiniJob: null, revision };
           }
+
+          if (!loadedAccount) throw new Error('Account snapshot unavailable.');
 
           const requestScope = request.scope;
           const tokenProvider =
             identity.current?.scope === requestScope ? identity.current.tokenProvider : undefined;
 
-          return loadBaseDataset(request.options, signal, {
+          const { dataset, homeMiniJob } = await loadRangeDataset({
+            key: request.options.key,
+            snapshot: loadedAccount.snapshot,
+            from: request.options.from,
+            to: request.options.to,
+            signal,
             tokenProvider,
-            loadHolidays: (holidaySignal) => {
-              holidaySignal.throwIfAborted();
-              const cached = client.getQueryData<CachedBankHolidays>(['bank-holidays']);
-              if (
-                cached &&
-                Temporal.Instant.compare(Temporal.Now.instant(), cached.expiresAt) < 0
-              ) {
-                return Promise.resolve(cached.value);
-              }
+          });
 
-              return fetchBankHolidays(holidaySignal).then((value) => {
-                if (!holidaySignal.aborted && activeScope.current === requestScope) {
-                  client.setQueryData<CachedBankHolidays>(['bank-holidays'], {
-                    value,
-                    expiresAt: Temporal.Now.instant().add({ hours: HOLIDAYS_TTL_HOURS }),
-                  });
-                }
-                return value;
-              });
-            },
-          }).then((result) => ({ ...result, revision }));
+          return { dataset, homeMiniJob, revision };
         }
       : skipToken,
   });
 
-  const base = request ? (query.data ?? null) : null;
-  const homeMiniJob = base && !query.isFetching && !query.isError ? base.homeMiniJob : null;
+  const fallbackBase =
+    !load && request && !query.data && query.isError
+      ? (client
+          .getQueriesData<LoadedBase>({
+            queryKey: [
+              'sessions',
+              request.scope,
+              request.options.region,
+              request.options.from,
+              request.options.to,
+            ],
+          })
+          .find(([, cached]) => cached !== undefined)?.[1] ?? null)
+      : null;
+
+  const base = request ? (query.data ?? fallbackBase) : null;
+  const loadingBase = request !== null && (accountQuery.isFetching || query.isFetching);
+  const baseError = request ? (accountQuery.error ?? query.error ?? null) : null;
+  const homeMiniJob =
+    base && !query.isPlaceholderData && !loadingBase && !baseError ? base.homeMiniJob : null;
 
   const homeMini = useQuery({
     queryKey:
@@ -142,6 +233,7 @@ export function useSessionData(
             request.options.region,
             request.options.from,
             request.options.to,
+            rangeAccountRevision,
             base.revision,
           ]
         : ['home-mini', 'idle'],
@@ -178,23 +270,25 @@ export function useSessionData(
 
   const tokens = useQuery({
     queryKey: ['happy-hour-tokens', request?.scope ?? 'idle'],
-    enabled: request !== null,
-    queryFn: request
-      ? ({ signal }) =>
-          fetchHappyHourTokens({
-            key: request.options.key,
-            account: request.options.account,
-            signal,
-            tokenProvider:
-              identity.current?.scope === request.scope
-                ? identity.current.tokenProvider
-                : undefined,
-          })
-      : skipToken,
+    enabled: Boolean(load) && request !== null,
+    queryFn:
+      load && request
+        ? ({ signal }) =>
+            fetchHappyHourTokens({
+              key: request.options.key,
+              account: request.options.account,
+              signal,
+              tokenProvider:
+                identity.current?.scope === request.scope
+                  ? identity.current.tokenProvider
+                  : undefined,
+            })
+        : skipToken,
   });
 
   function reset(forget = false) {
     activeScope.current = null;
+    void client.cancelQueries({ queryKey: ['account'] });
     void client.cancelQueries({ queryKey: ['sessions'] });
     void client.cancelQueries({ queryKey: ['home-mini'] });
     void client.cancelQueries({ queryKey: ['happy-hour-tokens'] });
@@ -224,19 +318,27 @@ export function useSessionData(
 
     activeScope.current = current.scope;
 
-    if (request?.scope === current.scope) {
-      void client.cancelQueries({ queryKey: ['home-mini'] });
-      void tokens.refetch();
-    }
-
+    const isManualRefresh = request?.scope === current.scope;
     identity.current = current;
     const next = { options, scope: current.scope };
 
-    if (JSON.stringify(queryKey(next)) === JSON.stringify(queryKey(request))) {
-      void query.refetch();
-    } else {
+    if (isManualRefresh) {
+      void client.cancelQueries({ queryKey: ['home-mini'] });
       setRequest(next);
+      if (load) {
+        void tokens.refetch();
+        if (
+          JSON.stringify(rangeKey(next, 'custom')) === JSON.stringify(rangeKey(request, 'custom'))
+        ) {
+          void query.refetch();
+        }
+      } else if (next.options.region === request.options.region) {
+        void accountQuery.refetch();
+      }
+      return;
     }
+
+    setRequest(next);
   }
 
   function changeRange(from: string, to: string) {
@@ -246,14 +348,22 @@ export function useSessionData(
     setRequest({ ...request, options: { ...request.options, from, to } });
   }
 
+  const happyHourTokens = load
+    ? request && !tokens.isError
+      ? (tokens.data ?? null)
+      : null
+    : (loadedAccount?.snapshot.happyHourTokens ?? null);
+
   return {
     changeRange,
     data,
     homeMiniPendingRange,
-    happyHourTokens: request && !tokens.isError ? (tokens.data ?? null) : null,
-    happyHourTokensLoading: request !== null && tokens.isPending && tokens.isFetching,
-    busy: request !== null && query.isFetching,
-    error: request && query.error ? query.error.message : '',
+    happyHourTokens,
+    happyHourTokensLoading: load
+      ? request !== null && tokens.isPending && tokens.isFetching
+      : false,
+    busy: loadingBase,
+    error: baseError ? baseError.message : '',
     connect,
     reset,
   };

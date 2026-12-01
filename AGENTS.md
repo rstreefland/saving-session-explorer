@@ -103,8 +103,9 @@ complexity proportional. Rules apply to all contributors, code, tests, and tooli
   than converting them to warnings or partial results. Clean up effects, subscriptions, and timers
   under React Strict Mode.
 - Encode path parameters and constrain authenticated pagination (host prefix, loop detection, max
-  pages). Keep retries/refreshes deliberate; keep Home Mini requests sequential and retain partial
-  successful days on failure; avoid background fetch or retry storms.
+  pages). Keep retries/refreshes deliberate; bound Home Mini telemetry concurrency (up to 3
+  concurrent UTC days, stopping further batches on failure while retaining partial successful days);
+  avoid background fetch or retry storms.
 - Preserve production CSP, bundled scripts/fonts, and restricted network origins. Keep GitHub
   Actions pinned to commit SHAs, permissions minimal, `persist-credentials: false`, and Playwright
   package/container versions aligned.
