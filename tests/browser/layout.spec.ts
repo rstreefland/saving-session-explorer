@@ -430,3 +430,24 @@ test('history header and first row keep the regular height while icons stay circ
     fitsViewport();
   }
 });
+
+test('mobile date fields stay inside the dialog padding', async () => {
+  await page.viewport(430, 932);
+  await openApp();
+  await page.getByRole('button', { name: 'Try demo' }).click();
+  await page.getByRole('button', { name: 'Custom dates' }).click();
+
+  const dialog = page.getByRole('dialog', { name: 'Custom dates' });
+  const dialogElement = dialog.element();
+  const dialogBounds = dialogElement.getBoundingClientRect();
+  const dialogStyle = getComputedStyle(dialogElement);
+  const contentRight = decimal(dialogBounds.left)
+    .plus(dialogElement.clientLeft)
+    .plus(dialogElement.clientWidth)
+    .minus(dialogStyle.paddingRight.replace('px', ''));
+
+  for (const field of dialog.getBySelector('input[type="date"]').all()) {
+    const fieldBounds = box(field);
+    expect(decimal(fieldBounds.right).lte(contentRight.plus(1))).toBe(true);
+  }
+});
