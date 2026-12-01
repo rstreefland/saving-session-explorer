@@ -1,7 +1,7 @@
 import { decimal } from '../domain/decimal';
 import { Temporal } from '../domain/time';
 import { useEffect, useMemo, useRef, useState } from 'react';
-import { skipToken, useQuery, useQueryClient } from '@tanstack/react-query';
+import { skipToken, useIsRestoring, useQuery, useQueryClient } from '@tanstack/react-query';
 import { fetchHappyHourTokens } from '../api/happyHourTokens';
 import {
   fetchBankHolidays,
@@ -34,7 +34,7 @@ interface AccountIdentity {
 
 interface CachedBankHolidays {
   value: Awaited<ReturnType<typeof fetchBankHolidays>>;
-  expiresAt: Temporal.Instant;
+  expiresAt: string;
 }
 
 interface LoadedAccount {
@@ -82,6 +82,7 @@ export function useSessionData(
   initialOptions: () => LoadOptions | null = () => null,
 ) {
   const client = useQueryClient();
+  const isRestoring = useIsRestoring();
 
   const [request, setRequest] = useState<Request | null>(() => {
     const options = initialOptions();
@@ -132,7 +133,10 @@ export function useSessionData(
                 const cached = client.getQueryData<CachedBankHolidays>(['bank-holidays']);
                 if (
                   cached &&
-                  Temporal.Instant.compare(Temporal.Now.instant(), cached.expiresAt) < 0
+                  Temporal.Instant.compare(
+                    Temporal.Now.instant(),
+                    Temporal.Instant.from(cached.expiresAt),
+                  ) < 0
                 ) {
                   return Promise.resolve(cached.value);
                 }
@@ -141,7 +145,9 @@ export function useSessionData(
                   if (!holidaySignal.aborted && activeScope.current === requestScope) {
                     client.setQueryData<CachedBankHolidays>(['bank-holidays'], {
                       value,
-                      expiresAt: Temporal.Now.instant().add({ hours: HOLIDAYS_TTL_HOURS }),
+                      expiresAt: Temporal.Now.instant()
+                        .add({ hours: HOLIDAYS_TTL_HOURS })
+                        .toString(),
                     });
                   }
                   return value;
@@ -219,7 +225,23 @@ export function useSessionData(
       : null;
 
   const base = request ? (query.data ?? fallbackBase) : null;
-  const loadingBase = request !== null && (accountQuery.isFetching || query.isFetching);
+
+  useEffect(() => {
+    if (!request || !loadedAccount || !base || query.isPlaceholderData) return;
+    client.removeQueries({
+      predicate: (cached) => {
+        const [prefix, scope, region, , , accountRevision] = cached.queryKey;
+        if (scope !== request.scope || region !== request.options.region) return false;
+        return (
+          (prefix === 'sessions' || prefix === 'home-mini') &&
+          accountRevision !== loadedAccount.revision
+        );
+      },
+    });
+  }, [client, request, loadedAccount, base, query.isPlaceholderData]);
+
+  const loadingBase =
+    request !== null && (isRestoring || accountQuery.isFetching || query.isFetching);
   const baseError = request ? (accountQuery.error ?? query.error ?? null) : null;
   const homeMiniJob =
     base && !query.isPlaceholderData && !loadingBase && !baseError ? base.homeMiniJob : null;

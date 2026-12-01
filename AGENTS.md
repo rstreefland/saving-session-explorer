@@ -90,8 +90,10 @@ complexity proportional. Rules apply to all contributors, code, tests, and tooli
 ## Account safety
 
 - Keep credentials and personal account data out of logs, raw error messages, query keys, public
-  HTML, committed fixtures, screenshots, and recordings. Results and readings stay in memory.
-- Any backend, analytics, persistent readings, credential-storage change, or write operation
+  HTML, committed fixtures, screenshots, and recordings. Cached query results may be persisted in
+  local browser IndexedDB only as decided in ADR-004 (credential-digest scoped, bounded to 24
+  hours, and cleared on account change or forget).
+- Any backend, analytics, broader persistence, credential-storage change, or write operation
   requires an explicit product decision in [docs/ADR.md](docs/ADR.md).
 - Account changes clear account-scoped data and cancel in-flight work. Forgetting disconnects and
   clears memory even if storage removal fails; attempt all removals and surface storage errors.

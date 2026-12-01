@@ -106,6 +106,23 @@ and [useSessionData.ts](../src/hooks/useSessionData.ts):
   blocking session data.
 - Refetched on manual refresh; errors leave the badge unavailable (showing the usual placeholder).
 
+## Local query cache persistence
+
+Defined in [queryCache.ts](../src/api/queryCache.ts), [queryClient.ts](../src/api/queryClient.ts),
+and [App.tsx](../src/App.tsx) (see ADR-004 in [ADR.md](ADR.md)):
+
+- Successful `account`, `sessions`, `home-mini`, and `bank-holidays` queries are persisted to
+  browser IndexedDB via `@tanstack/react-query-persist-client`,
+  `@tanstack/query-async-storage-persister`, and `idb-keyval` with a 24-hour `maxAge` and matching
+  `gcTime`.
+- Each persisted snapshot is tagged with a SHA-256 digest of the active account number and API key
+  (raw credentials are never written to IndexedDB or query keys). On reload, cached queries hydrate
+  immediately only when the stored digest matches the active credentials and the payload passes
+  schema validation; stale queries then revalidate in the background.
+- Switching accounts or credentials discards the persisted entry, **Forget account** deletes it
+  alongside `localStorage` (surfacing storage removal errors), and unavailable IndexedDB or Web
+  Crypto degrades cleanly to in-memory caching.
+
 ## Failure modes
 
 | Dependency failure                                            | Effect                                                                                   |

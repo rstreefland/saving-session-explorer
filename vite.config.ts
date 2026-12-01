@@ -65,7 +65,12 @@ const appConfig = defineConfig({
         manualChunks: {
           temporal: ['temporal-polyfill'],
           react: ['react', 'react-dom'],
-          query: ['@tanstack/react-query'],
+          query: [
+            '@tanstack/react-query',
+            '@tanstack/react-query-persist-client',
+            '@tanstack/query-async-storage-persister',
+            'idb-keyval',
+          ],
         },
       },
     },

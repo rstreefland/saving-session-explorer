@@ -1,10 +1,18 @@
 import { decimal } from './domain/decimal';
 import { Temporal, day, clockTime, formatDate, todayInLondon } from './domain/time';
-import { useEffect, useMemo, useState } from 'react';
+import { useEffect, useMemo, useRef, useState } from 'react';
 import { QueryClientProvider } from '@tanstack/react-query';
+import { PersistQueryClientProvider } from '@tanstack/react-query-persist-client';
 import { Activity, Moon, Sun } from 'lucide-react';
 import { loadDataset } from './api/client';
-import { createQueryClient } from './api/queryClient';
+import { createQueryClient, QUERY_CACHE_MAX_AGE_MS } from './api/queryClient';
+import {
+  createQueryPersister,
+  QUERY_CACHE_BUSTER,
+  shouldPersistQuery,
+  type CacheCredentials,
+  type CredentialQueryPersister,
+} from './api/queryCache';
 import { dataWarnings } from './domain/availability';
 import { sessionTotals } from './domain/totals';
 import { calculateAll, indexDatasetReadings } from './domain/calculate';
@@ -28,19 +36,73 @@ interface AppProps {
   load?: typeof loadDataset;
 }
 
+interface SessionLensProps extends AppProps {
+  queryCache?: CredentialQueryPersister;
+  getCredentials?: () => CacheCredentials | null;
+  setCredentials?: (credentials: CacheCredentials | null) => void;
+}
+
+function readSavedCredentials(): CacheCredentials | null {
+  const key = readKey().trim();
+  const account = readAccount().trim();
+
+  return key && /^A-[A-Za-z0-9]+$/.test(account) ? { account, key } : null;
+}
+
 export default function App(props: AppProps = {}) {
   const [client] = useState(createQueryClient);
+  const credentialsRef = useRef<CacheCredentials | null | undefined>(undefined);
+  if (credentialsRef.current === undefined) {
+    credentialsRef.current = readSavedCredentials();
+  }
 
-  useEffect(() => () => client.clear(), [client]);
+  const [queryCache] = useState<CredentialQueryPersister | null>(() =>
+    props.load
+      ? null
+      : createQueryPersister({
+          getCredentials: () => credentialsRef.current ?? null,
+        }),
+  );
+
+  useEffect(() => {
+    queryCache?.resume();
+    return () => {
+      queryCache?.pause();
+      client.clear();
+    };
+  }, [client, queryCache]);
+
+  if (!queryCache) {
+    return (
+      <QueryClientProvider client={client}>
+        <SessionLens {...props} />
+      </QueryClientProvider>
+    );
+  }
 
   return (
-    <QueryClientProvider client={client}>
-      <SessionLens {...props} />
-    </QueryClientProvider>
+    <PersistQueryClientProvider
+      client={client}
+      persistOptions={{
+        persister: queryCache.persister,
+        maxAge: QUERY_CACHE_MAX_AGE_MS,
+        buster: QUERY_CACHE_BUSTER,
+        dehydrateOptions: { shouldDehydrateQuery: shouldPersistQuery },
+      }}
+    >
+      <SessionLens
+        {...props}
+        queryCache={queryCache}
+        getCredentials={() => credentialsRef.current ?? null}
+        setCredentials={(credentials) => {
+          credentialsRef.current = credentials;
+        }}
+      />
+    </PersistQueryClientProvider>
   );
 }
 
-function SessionLens({ load }: AppProps) {
+function SessionLens({ load, queryCache, getCredentials, setCredentials }: SessionLensProps) {
   const [themePreference, setThemePreference] = useState(readThemePreference);
   const [systemDark, setSystemDark] = useState(
     () => window.matchMedia?.('(prefers-color-scheme: dark)').matches ?? false,
@@ -67,15 +129,13 @@ function SessionLens({ load }: AppProps) {
   const [selected, setSelected] = useState<Preset | 'custom'>('30d');
   const [demo, setDemo] = useState<Dataset | null>(null);
   const [validationError, setValidationError] = useState('');
+  const [cacheError, setCacheError] = useState('');
   const [type, setType] = useState<SessionType>('TURN_DOWN');
+  const actionEpoch = useRef(0);
 
   const remote = useSessionData(load, () => {
-    const key = readKey().trim();
-    const account = readAccount().trim();
-
-    return key && /^A-[A-Za-z0-9]+$/.test(account)
-      ? { key, account, region: 'auto', ...range }
-      : null;
+    const saved = readSavedCredentials();
+    return saved ? { ...saved, region: 'auto', ...range } : null;
   });
 
   const data = demo ?? remote.data;
@@ -121,12 +181,29 @@ function SessionLens({ load }: AppProps) {
 
   const warnings = data ? (type !== 'WEEKEND_HAPPY_HOUR' ? dataWarnings(data) : data.warnings) : [];
   const homeMiniPendingRange = demo ? null : remote.homeMiniPendingRange;
-  const error = validationError || remote.error;
+  const error = validationError || remote.error || cacheError;
 
   function reset(forget = false) {
+    actionEpoch.current = decimal(actionEpoch.current).plus(1).toNumber();
+    const epoch = actionEpoch.current;
+
+    if (forget) {
+      queryCache?.invalidate();
+      setCredentials?.(null);
+    }
+
     remote.reset(forget);
     setDemo(null);
     setValidationError('');
+    setCacheError('');
+
+    if (forget && queryCache) {
+      void queryCache.clear().catch((clearError: unknown) => {
+        if (actionEpoch.current === epoch && clearError instanceof Error) {
+          setCacheError(clearError.message);
+        }
+      });
+    }
   }
 
   function changeRange(nextFrom: string, nextTo: string, preset: Preset | 'custom') {
@@ -137,13 +214,16 @@ function SessionLens({ load }: AppProps) {
     }
 
     setValidationError('');
+    setCacheError('');
     setRange({ from: nextFrom, to: nextTo });
     setSelected(preset);
   }
 
   function connect(key: string, account: string) {
+    actionEpoch.current = decimal(actionEpoch.current).plus(1).toNumber();
     setDemo(null);
     setValidationError('');
+    setCacheError('');
 
     const nextRange = selected === '30d' ? last30Days() : range;
 
@@ -154,6 +234,13 @@ function SessionLens({ load }: AppProps) {
       return;
     }
 
+    const previous = getCredentials?.() ?? null;
+    if (previous && (previous.account !== account || previous.key !== key)) {
+      queryCache?.invalidate();
+      void queryCache?.persister.removeClient();
+    }
+
+    setCredentials?.({ account, key });
     setRange(nextRange);
     remote.connect({ key, account, region: 'auto', ...nextRange });
   }
