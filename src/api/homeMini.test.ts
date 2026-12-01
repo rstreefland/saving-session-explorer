@@ -13,6 +13,7 @@ import {
   fetchHomeMiniTelemetry,
   fillHomeMiniGaps,
   mergeHomeMini,
+  mergeHomeMiniCache,
   planHomeMiniFallback,
 } from './homeMini';
 const start = milliseconds('2026-11-05T00:00:00Z');
@@ -499,4 +500,70 @@ it('prioritizes session and baseline days first and bounds telemetry batches to 
     '2026-11-02',
     '2026-11-05',
   ]);
+});
+
+it('merges cached Home Mini days without losing prior days and prunes intervals covered by standard data', () => {
+  const day1 = {
+    interval_start: '2026-11-28T00:00:00.000Z',
+    interval_end: '2026-11-28T00:30:00.000Z',
+    consumption: '0.1',
+    source: 'home-mini' as const,
+  };
+  const day2 = {
+    interval_start: '2026-11-29T00:00:00.000Z',
+    interval_end: '2026-11-29T00:30:00.000Z',
+    consumption: '0.2',
+    source: 'home-mini' as const,
+  };
+  const day3 = {
+    interval_start: '2026-11-30T00:00:00.000Z',
+    interval_end: '2026-11-30T00:30:00.000Z',
+    consumption: '0.3',
+    source: 'home-mini' as const,
+  };
+  const standardDay1 = {
+    interval_start: '2026-11-28T00:00:00.000Z',
+    interval_end: '2026-11-28T00:30:00.000Z',
+    consumption: '0.12',
+  };
+
+  expect(
+    mergeHomeMiniCache({
+      existing: [day1, day2],
+      incoming: [day3],
+      standardImports: [standardDay1],
+    }),
+  ).toEqual([day2, day3]);
+});
+
+it('throws the abort reason when cancelled mid-batch even if an earlier sibling rejected with HTTP 429', async () => {
+  const controller = new AbortController();
+
+  vi.stubGlobal(
+    'fetch',
+    vi
+      .fn()
+      .mockResolvedValueOnce({ ok: false, status: 429 })
+      .mockImplementationOnce(
+        () =>
+          new Promise((_resolve, reject) => {
+            controller.signal.addEventListener('abort', () => reject(controller.signal.reason), {
+              once: true,
+            });
+            controller.abort(new Error('Cancelled by user'));
+          }),
+      ),
+  );
+
+  await expect(
+    fetchHomeMiniTelemetry({
+      deviceId: 'mini-1',
+      windows: [
+        [milliseconds('2026-11-05T00:00:00Z'), milliseconds('2026-11-06T00:00:00Z')],
+        [milliseconds('2026-11-04T00:00:00Z'), milliseconds('2026-11-05T00:00:00Z')],
+      ],
+      token: 'jwt',
+      signal: controller.signal,
+    }),
+  ).rejects.toThrow('Cancelled by user');
 });

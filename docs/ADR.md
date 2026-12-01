@@ -32,8 +32,8 @@ High-level choices whose reversal would materially change the app. Coding rules 
 
 - **Date:** 2026-11-30 · **Status:** Accepted; implemented
 - **Decision:** Cache fetched account snapshots and half-hourly meter readings locally in browser
-  IndexedDB (keyed by a SHA-256 digest of the account number, never storing API keys or JWTs) to
-  hydrate returning visits immediately and fetch only incremental deltas.
+  IndexedDB (keyed by a SHA-256 digest of the account number and API key, never storing raw API keys
+  or JWTs) to hydrate returning visits immediately and fetch only incremental deltas.
 - **Rationale & consequences:** Historical half-hourly readings rarely change once settled, while
   re-fetching multi-month history on every page load adds avoidable latency. Keeping the cache
   strictly browser-local preserves read-only, backend-free operation. Forgetting an account or

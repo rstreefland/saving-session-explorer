@@ -91,8 +91,8 @@ complexity proportional. Rules apply to all contributors, code, tests, and tooli
 
 - Keep credentials and personal account data out of logs, raw error messages, query keys, public
   HTML, committed fixtures, screenshots, and recordings. Browser-local IndexedDB caching of
-  snapshots and readings follows ADR-004 (keyed by account-number hash, never storing API keys or
-  tokens) and must be cleared on account switch or forget.
+  snapshots and readings follows ADR-004 (keyed by a SHA-256 digest of account number and API key,
+  never storing raw API keys or tokens) and must be cleared on account switch or forget.
 - Any backend, analytics, credential-storage change, or write operation requires an explicit
   product decision in [docs/ADR.md](docs/ADR.md).
 - Account changes clear account-scoped data and cancel in-flight work. Forgetting disconnects and

@@ -1,7 +1,7 @@
 import { useEffect, useState, useRef } from 'react';
 import { KeyRound } from 'lucide-react';
 import { readKey, saveKey, readAccount, saveAccount, forgetAccount } from '../domain/storage';
-import { clearAccountCache } from '../api/localCache';
+import { decimal } from '../domain/decimal';
 
 export function ConnectionForm({
   onConnect,
@@ -14,7 +14,7 @@ export function ConnectionForm({
   accountHolderName,
 }: {
   onConnect: (key: string, account: string) => void;
-  onForget: () => void;
+  onForget: (onCacheError?: (error: Error) => void) => void;
   onDemo: () => void;
   busy: boolean;
   connected?: boolean;
@@ -31,6 +31,7 @@ export function ConnectionForm({
     );
 
   const lastConnection = useRef<{ number?: string; name?: string | null; region?: string }>({});
+  const forgetAttempt = useRef(0);
 
   useEffect(() => {
     if (connected) {
@@ -44,14 +45,20 @@ export function ConnectionForm({
   }, [connected, busy, accountNumber, accountHolderName, holidayRegion]);
 
   function forget() {
+    const attempt = (forgetAttempt.current = decimal(forgetAttempt.current).plus(1).toNumber());
     lastConnection.current = {};
     setKey('');
     setAccount('');
     setError('');
     setExpanded(true);
-    onForget();
 
     let storageFailed = false;
+    onForget((cacheError) => {
+      if (!storageFailed && forgetAttempt.current === attempt) {
+        setError(cacheError.message);
+      }
+    });
+
     try {
       forgetAccount();
     } catch (error) {
@@ -59,12 +66,6 @@ export function ConnectionForm({
       storageFailed = true;
       setError(error.message);
     }
-
-    void clearAccountCache().catch((error: unknown) => {
-      if (!storageFailed && error instanceof Error) {
-        setError(error.message);
-      }
-    });
   }
 
   const displayRegion = holidayRegion ?? lastConnection.current.region;
@@ -151,6 +152,7 @@ export function ConnectionForm({
           <form
             onSubmit={(event) => {
               event.preventDefault();
+              forgetAttempt.current = decimal(forgetAttempt.current).plus(1).toNumber();
               setError('');
 
               try {

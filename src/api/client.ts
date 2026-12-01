@@ -10,14 +10,13 @@ import {
 export { AUTH, GRAPHQL, graphql } from './transport';
 import { decimal } from '../domain/decimal';
 import {
-  addMilliseconds,
   alignedHalfHour,
   elapsedHalfHour,
   instantString,
   local,
   midnight,
   milliseconds,
-  roundHalfHour,
+  referenceTime,
   Temporal,
 } from '../domain/time';
 import { numericSchema } from './numericSchema';
@@ -32,8 +31,24 @@ import {
   type HomeMiniJob,
 } from './homeMini';
 import { isAuthFailure, withKrakenToken, type KrakenTokenProvider } from './krakenAuth';
+import {
+  incrementalSyncSpans,
+  mergeSpanReadings,
+  mergeSpans,
+  settledUpperBound,
+  subtractCoveredSpans,
+  type ReadingSpan,
+} from './readingSpans';
+export {
+  incrementalSyncSpans,
+  mergeSpanReadings,
+  mergeSpans,
+  settledUpperBound,
+  subtractCoveredSpans,
+  type ReadingSpan,
+} from './readingSpans';
 import { inferHolidayRegion } from '../domain/region';
-import { referenceDays } from '../domain/calculate';
+import { isSupportedSession, referenceDays } from '../domain/calculate';
 import { isHappyHour } from '../domain/session';
 import type { BaselineIssue, Dataset, Reading, Session } from '../domain/types';
 
@@ -41,8 +56,6 @@ import type { BaselineIssue, Dataset, Reading, Session } from '../domain/types';
 z.config({ jitless: true });
 
 const REST = 'https://api.oegb-kraken.energy/v1/';
-const HALF_HOUR = 1_800_000;
-const RECENT_GAP_LOOKBACK_MS = 604_800_000;
 const GRAPHQL_ERROR_MESSAGE =
   'Octopus could not complete the query. Check credentials and account access; its API may have changed.';
 
@@ -62,14 +75,12 @@ export const sessionSchema = z.object({
   rewardGivenInOctoPoints: nullable,
   rewardGivenInPence: nullable.nullish(),
   energyUsedInKwh: nullable.nullish(),
-  rewardPerKwhInOctoPoints: nullable.nullish(),
 });
 
 export const readingSchema = z.object({
   interval_start: iso,
   interval_end: iso,
   consumption: numericSchema,
-  source: z.literal('home-mini').optional(),
 });
 
 export const meterPointSchema = z.object({
@@ -114,6 +125,18 @@ export const SESSION_QUERY = `query Sessions($account: String!) {
   }
 }`;
 
+const SESSION_QUERY_WITHOUT_TOKENS = `query Sessions($account: String!) {
+  savingSessions {
+    events { id startAt endAt rewardPerKwhInOctoPoints }
+    eventCount
+    account(accountNumber: $account) {
+      signedUpMeterPoint { mpan gspGroupId }
+      joinedEvents { eventId startAt endAt eventType resultsStatus resultsSetAt
+        energyDeltaKwh baselineConsumptionDeltaKwh consumptionDeltaKwh rewardGivenInOctoPoints rewardGivenInPence energyUsedInKwh }
+    }
+  }
+}`;
+
 export const ACCOUNT_CONTEXT_QUERY = `query AccountContext($account: String!) {
   account(accountNumber: $account) {
     number
@@ -140,20 +163,20 @@ const profileFieldsSchema = z.object({
   billingName: z.string().nullable().optional(),
 });
 
+const graphqlMeterSchema = z.object({
+  serialNumber: z.string(),
+  smartImportElectricityMeter: z.object({ deviceId: z.string() }).nullable().optional(),
+});
+
+const graphqlMeterPointSchema = z.object({
+  mpan: z.string(),
+  direction: z.enum(['IMPORT', 'EXPORT']),
+  meters: z.array(graphqlMeterSchema),
+});
+
 const graphqlPropertiesSchema = z.array(
   z.object({
-    electricityMeterPoints: z.array(
-      z.object({
-        mpan: z.string(),
-        direction: z.enum(['IMPORT', 'EXPORT']),
-        meters: z.array(
-          z.object({
-            serialNumber: z.string(),
-            smartImportElectricityMeter: z.object({ deviceId: z.string() }).nullable().optional(),
-          }),
-        ),
-      }),
-    ),
+    electricityMeterPoints: z.array(graphqlMeterPointSchema),
   }),
 );
 
@@ -164,8 +187,6 @@ interface AccountContextResult {
   accountDetails: Account | null;
   homeMiniAgreements: HomeMiniAgreements;
 }
-
-export type ReadingSpan = readonly [number, number];
 
 export interface MeterReadingCache {
   readonly serial: string;
@@ -228,6 +249,55 @@ export interface RangeReadingsResult extends BaseDatasetResult {
 
 function restAuthHeader({ key, token }: { key: string; token?: string }): string {
   return token ? `JWT ${token}` : `Basic ${btoa(key + ':')}`;
+}
+
+function createStageController(parentSignal: AbortSignal) {
+  const controller = new AbortController();
+  const onParentAbort = () => controller.abort(parentSignal.reason);
+
+  if (parentSignal.aborted) {
+    controller.abort(parentSignal.reason);
+  } else {
+    parentSignal.addEventListener('abort', onParentAbort, { once: true });
+  }
+
+  return {
+    controller,
+    cleanup: () => parentSignal.removeEventListener('abort', onParentAbort),
+  };
+}
+
+function runWithActiveToken<T>({
+  key,
+  tokenProvider,
+  initialToken,
+  signal,
+  run,
+}: {
+  key: string;
+  tokenProvider?: KrakenTokenProvider;
+  initialToken?: string;
+  signal: AbortSignal;
+  run: (token: string, fromCache: boolean) => Promise<T>;
+}): Promise<T> {
+  if (tokenProvider) {
+    return withKrakenToken({
+      key,
+      tokenProvider,
+      signal,
+      run: (token, lease) => run(token, lease.fromCache),
+    });
+  }
+
+  if (initialToken) {
+    return run(initialToken, false);
+  }
+
+  return withKrakenToken({
+    key,
+    signal,
+    run: (token, lease) => run(token, lease.fromCache),
+  });
 }
 
 export async function fetchAccount(
@@ -299,6 +369,10 @@ export async function fetchReadings(
   return readings;
 }
 
+function uniqueSortedSerials(point: MeterPoint): string[] {
+  return [...new Set(point.meters.map((meter) => meter.serial_number))].sort();
+}
+
 function latestValidReadingEnd(readings: readonly Reading[]): number | null {
   let latest: number | null = null;
 
@@ -316,6 +390,47 @@ function latestValidReadingEnd(readings: readonly Reading[]): number | null {
   return latest;
 }
 
+// Sorting serials first makes ties deterministic, independent of API response order.
+function pickLatestSerial<T extends { serial: string; latest: number | null }>(
+  candidates: readonly T[],
+): T | null {
+  return candidates.reduce<T | null>(
+    (best, candidate) =>
+      candidate.latest !== null &&
+      (best === null || best.latest === null || candidate.latest > best.latest)
+        ? candidate
+        : best,
+    null,
+  );
+}
+
+async function probeSerialLatest({
+  key,
+  mpan,
+  serial,
+  signal,
+  token,
+}: {
+  key: string;
+  mpan: string;
+  serial: string;
+  signal: AbortSignal;
+  token?: string;
+}): Promise<{ serial: string; latest: number | null }> {
+  const url = consumptionUrl(mpan, serial, { page_size: '100', order_by: '-period' });
+
+  try {
+    for await (const page of readingPages(key, url, signal, 10, token)) {
+      const latest = latestValidReadingEnd(page);
+      if (latest !== null) return { serial, latest };
+    }
+  } catch (error) {
+    if (signal.aborted || !(error instanceof HttpError) || error.status !== 404) throw error;
+  }
+
+  return { serial, latest: null };
+}
+
 /** Compare actual half-hour readings, rather than account API ordering or installation dates. */
 export async function selectMeter(
   key: string,
@@ -325,7 +440,7 @@ export async function selectMeter(
 ): Promise<string> {
   signal.throwIfAborted();
 
-  const serials = [...new Set(point.meters.map((meter) => meter.serial_number))].sort();
+  const serials = uniqueSortedSerials(point);
 
   if (serials.length === 0)
     throw new Error('Octopus returned no electricity meter for the registered meter point.');
@@ -333,33 +448,12 @@ export async function selectMeter(
   if (serials.length === 1) return serials[0];
 
   const candidates = await Promise.all(
-    serials.map(async (serial) => {
-      const url = consumptionUrl(point.mpan, serial, { page_size: '100', order_by: '-period' });
-
-      try {
-        for await (const page of readingPages(key, url, signal, 10, token)) {
-          const latest = latestValidReadingEnd(page);
-          if (latest !== null) return { serial, latest };
-        }
-      } catch (error) {
-        if (signal.aborted || !(error instanceof HttpError) || error.status !== 404) throw error;
-      }
-
-      return { serial, latest: null };
-    }),
+    serials.map((serial) => probeSerialLatest({ key, mpan: point.mpan, serial, signal, token })),
   );
 
   signal.throwIfAborted();
 
-  // Sorting serials first makes ties deterministic, independent of API response order.
-  const selected = candidates.reduce<(typeof candidates)[number] | null>(
-    (best, candidate) =>
-      candidate.latest !== null &&
-      (best === null || best.latest === null || candidate.latest > best.latest)
-        ? candidate
-        : best,
-    null,
-  );
+  const selected = pickLatestSerial(candidates);
 
   if (!selected)
     throw new Error(
@@ -388,7 +482,7 @@ async function resolveMeterReadings({
 }): Promise<{ serial: string; readings: Reading[] }> {
   signal.throwIfAborted();
 
-  const serials = [...new Set(point.meters.map((meter) => meter.serial_number))].sort();
+  const serials = uniqueSortedSerials(point);
 
   if (serials.length === 0)
     throw new Error('Octopus returned no electricity meter for the registered meter point.');
@@ -398,152 +492,40 @@ async function resolveMeterReadings({
     return { serial: serials[0], readings };
   }
 
+  // Historical ranges ending in the past cannot determine the globally newest meter
+  // from in-window data alone, so probe first and fetch history only for the winner.
+  if (milliseconds(to) < now) {
+    const serial = await selectMeter(key, point, signal, token);
+    const readings = await fetchReadings(key, point.mpan, serial, from, to, signal, token);
+    return { serial, readings };
+  }
+
   // Fetch the required window for every candidate serial in parallel so active-window
   // meter selection finishes in one round-trip without discarding fetched readings.
   const fetched = await Promise.all(
-    serials.map(async (serial) => {
-      try {
-        const readings = await fetchReadings(key, point.mpan, serial, from, to, signal, token);
-        return { serial, readings, latest: latestValidReadingEnd(readings) };
-      } catch (error) {
-        if (signal.aborted || !(error instanceof HttpError) || error.status !== 404) throw error;
-        return { serial, readings: [] as Reading[], latest: null };
-      }
-    }),
+    serials.map(
+      async (serial): Promise<{ serial: string; readings: Reading[]; latest: number | null }> => {
+        try {
+          const readings = await fetchReadings(key, point.mpan, serial, from, to, signal, token);
+          return { serial, readings, latest: latestValidReadingEnd(readings) };
+        } catch (error) {
+          if (signal.aborted || !(error instanceof HttpError) || error.status !== 404) throw error;
+          return { serial, readings: [], latest: null };
+        }
+      },
+    ),
   );
 
   signal.throwIfAborted();
 
-  const toMs = milliseconds(to);
-  if (toMs >= now) {
-    const selected = fetched.reduce<(typeof fetched)[number] | null>(
-      (best, candidate) =>
-        candidate.latest !== null &&
-        (best === null || best.latest === null || candidate.latest > best.latest)
-          ? candidate
-          : best,
-      null,
-    );
-
-    if (selected) {
-      return { serial: selected.serial, readings: selected.readings };
-    }
+  const selected = pickLatestSerial(fetched);
+  if (selected) {
+    return { serial: selected.serial, readings: selected.readings };
   }
 
   const serial = await selectMeter(key, point, signal, token);
   const matched = fetched.find((item) => item.serial === serial);
   return { serial, readings: matched ? matched.readings : [] };
-}
-
-export function mergeSpans(spans: readonly ReadingSpan[]): ReadingSpan[] {
-  const valid = spans
-    .filter(([start, end]) => start < end)
-    .sort((a, b) => (a[0] < b[0] ? -1 : a[0] > b[0] ? 1 : a[1] < b[1] ? -1 : a[1] > b[1] ? 1 : 0));
-
-  const merged: ReadingSpan[] = [];
-
-  for (const [start, end] of valid) {
-    const last = merged.at(-1);
-    if (last && start <= last[1]) {
-      merged[decimal(merged.length).minus(1).toNumber()] = [last[0], end > last[1] ? end : last[1]];
-    } else {
-      merged.push([start, end]);
-    }
-  }
-
-  return merged;
-}
-
-export function subtractCoveredSpans({
-  start,
-  end,
-  covered,
-}: {
-  start: number;
-  end: number;
-  covered: readonly ReadingSpan[];
-}): ReadingSpan[] {
-  if (start >= end) return [];
-
-  const merged = mergeSpans(covered);
-  const missing: ReadingSpan[] = [];
-  let cursor = start;
-
-  for (const [covStart, covEnd] of merged) {
-    if (covEnd <= cursor) continue;
-    if (covStart >= end) break;
-    if (covStart > cursor) missing.push([cursor, covStart]);
-    if (covEnd > cursor) cursor = covEnd;
-    if (cursor >= end) break;
-  }
-
-  if (cursor < end) missing.push([cursor, end]);
-  return missing;
-}
-
-export function mergeSpanReadings({
-  existing,
-  incoming,
-  spanStart,
-  spanEnd,
-}: {
-  existing: readonly Reading[];
-  incoming: readonly Reading[];
-  spanStart: number;
-  spanEnd: number;
-}): Reading[] {
-  const kept = existing.filter((reading) => {
-    const start = milliseconds(reading.interval_start);
-    return start < spanStart || start >= spanEnd;
-  });
-
-  const scopedIncoming = incoming.filter((reading) => {
-    const start = milliseconds(reading.interval_start);
-    return start >= spanStart && start < spanEnd;
-  });
-
-  return [...kept, ...scopedIncoming];
-}
-
-export function incrementalSyncSpans({
-  start,
-  end,
-  covered,
-  readings,
-  now,
-}: {
-  start: number;
-  end: number;
-  covered: readonly ReadingSpan[];
-  readings: readonly Reading[];
-  now: number;
-}): ReadingSpan[] {
-  const spans: ReadingSpan[] = [...subtractCoveredSpans({ start, end, covered })];
-
-  const completedEnd = roundHalfHour(now, 'floor');
-  const checkEnd = end < completedEnd ? end : completedEnd;
-  const recentCutoff = Temporal.Instant.fromEpochMilliseconds(now).subtract({
-    milliseconds: RECENT_GAP_LOOKBACK_MS,
-  }).epochMilliseconds;
-  const checkStart = roundHalfHour(start > recentCutoff ? start : recentCutoff, 'ceil');
-
-  if (checkStart < checkEnd) {
-    const occupied = new Set(readings.map((reading) => milliseconds(reading.interval_start)));
-    let earliestMissing: number | null = null;
-
-    for (let time = checkStart; time < checkEnd; time = addMilliseconds(time, HALF_HOUR)) {
-      if (!occupied.has(time)) {
-        earliestMissing = time;
-        break;
-      }
-    }
-
-    if (earliestMissing !== null) {
-      spans.push([earliestMissing, end]);
-    }
-  }
-
-  return mergeSpans(spans);
 }
 
 function isTokenBalanceError(entry: unknown): boolean {
@@ -558,13 +540,21 @@ function isTokenBalanceError(entry: unknown): boolean {
   );
 }
 
+const sessionsAccountNullCheckSchema = z.object({
+  savingSessions: z.object({
+    account: z.unknown(),
+  }),
+});
+
 async function fetchSessionsEnvelope({
   account,
   token,
+  fromCache,
   signal,
 }: {
   account: string;
   token: string;
+  fromCache: boolean;
   signal: AbortSignal;
 }): Promise<{ data: unknown; tokenBalanceError: boolean }> {
   const envelope = await graphqlEnvelope({
@@ -575,13 +565,40 @@ async function fetchSessionsEnvelope({
     token,
   });
 
-  if (envelope.errors.length && hasGraphqlAuthError(envelope.errors)) {
+  const nonTokenErrors = envelope.errors.filter((entry) => !isTokenBalanceError(entry));
+
+  if (nonTokenErrors.length > 0) {
+    if (hasGraphqlAuthError(nonTokenErrors)) throw new KrakenAuthError();
+    throw new Error(GRAPHQL_ERROR_MESSAGE);
+  }
+
+  if (envelope.errors.length > 0 && fromCache && hasGraphqlAuthError(envelope.errors)) {
     throw new KrakenAuthError();
   }
 
-  const nonTokenErrors = envelope.errors.filter((entry) => !isTokenBalanceError(entry));
-  if (nonTokenErrors.length > 0 || !envelope.data) {
+  if (!envelope.data) {
     throw new Error(GRAPHQL_ERROR_MESSAGE);
+  }
+
+  // If a tokenBalance error bubbled null onto savingSessions.account, retry without tokenBalance.
+  if (envelope.errors.length > 0) {
+    const check = sessionsAccountNullCheckSchema.safeParse(envelope.data);
+    if (check.success && check.data.savingSessions.account === null) {
+      const retry = await graphqlEnvelope({
+        url: GRAPHQL,
+        query: SESSION_QUERY_WITHOUT_TOKENS,
+        variables: { account },
+        signal,
+        token,
+      });
+
+      if (retry.errors.length > 0 || !retry.data) {
+        if (hasGraphqlAuthError(retry.errors)) throw new KrakenAuthError();
+        throw new Error(GRAPHQL_ERROR_MESSAGE);
+      }
+
+      return { data: retry.data, tokenBalanceError: true };
+    }
   }
 
   return {
@@ -619,6 +636,7 @@ async function fetchAccountContext({
     let hasTopLevelError = false;
     let hasProfileError = false;
     let hasPropertiesError = false;
+    let hasHomeMiniError = false;
 
     for (const entry of envelope.errors) {
       const parsed = errorPathSchema.safeParse(entry);
@@ -629,7 +647,11 @@ async function fetchAccountContext({
       } else if (path[1] === 'number' || path[1] === 'billingName') {
         hasProfileError = true;
       } else if (path[1] === 'properties') {
-        hasPropertiesError = true;
+        if (path.at(-1) === 'smartImportElectricityMeter') {
+          hasHomeMiniError = true;
+        } else {
+          hasPropertiesError = true;
+        }
       } else {
         hasTopLevelError = true;
       }
@@ -639,14 +661,11 @@ async function fetchAccountContext({
       .object({ account: z.record(z.string(), z.unknown()).nullable() })
       .safeParse(envelope.data);
 
-    if (!accountContainer.success) {
+    if (!accountContainer.success || accountContainer.data.account === null) {
       return { profile: null, accountDetails: null, homeMiniAgreements: { status: 'failed' } };
     }
 
     const accountData = accountContainer.data.account;
-    if (accountData === null) {
-      return { profile: null, accountDetails: null, homeMiniAgreements: { status: 'failed' } };
-    }
 
     let profile: { number: string | null; billingName: string | null } | null = null;
     if (!hasTopLevelError && !hasProfileError) {
@@ -675,21 +694,23 @@ async function fetchAccountContext({
           })),
         };
 
-        const agreements: ElectricityAgreement[] = parsedProperties.data.flatMap((property) =>
-          property.electricityMeterPoints
-            .filter((mp) => mp.direction === 'IMPORT')
-            .map((mp) => ({
-              meterPoint: {
-                mpan: mp.mpan,
-                meters: mp.meters.map((meter) => ({
-                  serialNumber: meter.serialNumber,
-                  smartImportElectricityMeter: meter.smartImportElectricityMeter ?? null,
-                })),
-              },
-            })),
-        );
+        if (!hasHomeMiniError) {
+          const agreements: ElectricityAgreement[] = parsedProperties.data.flatMap((property) =>
+            property.electricityMeterPoints
+              .filter((mp) => mp.direction === 'IMPORT')
+              .map((mp) => ({
+                meterPoint: {
+                  mpan: mp.mpan,
+                  meters: mp.meters.map((meter) => ({
+                    serialNumber: meter.serialNumber,
+                    smartImportElectricityMeter: meter.smartImportElectricityMeter ?? null,
+                  })),
+                },
+              })),
+          );
 
-        homeMiniAgreements = { status: 'ready', agreements };
+          homeMiniAgreements = { status: 'ready', agreements };
+        }
       }
     }
 
@@ -707,11 +728,13 @@ async function fetchAccountContext({
 async function optionalDependency<T>(
   load: () => Promise<T>,
   signal: AbortSignal,
+  rethrowAuthFailure = false,
 ): Promise<{ available: true; value: T } | { available: false }> {
   try {
     return { available: true, value: await load() };
   } catch (error) {
     if (signal.aborted) throw error;
+    if (rethrowAuthFailure && isAuthFailure(error)) throw error;
 
     return { available: false };
   }
@@ -746,14 +769,7 @@ export async function loadAccountSnapshot({
   tokenProvider?: KrakenTokenProvider;
   loadHolidays?: (signal: AbortSignal) => Promise<BankHolidays>;
 }): Promise<{ snapshot: AccountSnapshot; token: string }> {
-  const stageController = new AbortController();
-  const onParentAbort = () => stageController.abort(signal.reason);
-
-  if (signal.aborted) {
-    stageController.abort(signal.reason);
-  } else {
-    signal.addEventListener('abort', onParentAbort, { once: true });
-  }
+  const { controller: stageController, cleanup } = createStageController(signal);
 
   let token = '';
   let sessionsResponse: { data: unknown; tokenBalanceError: boolean };
@@ -771,6 +787,7 @@ export async function loadAccountSnapshot({
           fetchSessionsEnvelope({
             account,
             token: resolvedToken,
+            fromCache: lease.fromCache,
             signal: stageController.signal,
           }),
           fetchAccountContext({
@@ -797,7 +814,7 @@ export async function loadAccountSnapshot({
     if (!signal.aborted) stageController.abort(error);
     throw error;
   } finally {
-    signal.removeEventListener('abort', onParentAbort);
+    cleanup();
   }
 
   const parsedSessions = z
@@ -840,17 +857,16 @@ export async function loadAccountSnapshot({
 
   let points = findMeterPoints(accountContext.accountDetails, mpan);
   if (!points) {
-    const restAccount = tokenProvider
-      ? await withKrakenToken({
-          key,
-          tokenProvider,
-          signal,
-          run: (resolvedToken) => {
-            token = resolvedToken;
-            return fetchAccount(key, account, signal, resolvedToken);
-          },
-        })
-      : await fetchAccount(key, account, signal, token);
+    const restAccount = await runWithActiveToken({
+      key,
+      tokenProvider,
+      initialToken: token,
+      signal,
+      run: (resolvedToken) => {
+        token = resolvedToken;
+        return fetchAccount(key, account, signal, resolvedToken);
+      },
+    });
     points = findMeterPoints(restAccount, mpan);
   }
 
@@ -945,22 +961,30 @@ export function requiredHistoryWindow({
   const priorityDays = new Set<string>();
 
   for (const session of sessions) {
-    for (
-      let t = milliseconds(session.startAt);
-      t < milliseconds(session.endAt);
-      t = addMilliseconds(t, HALF_HOUR)
-    ) {
-      priorityDays.add(instantString(t).slice(0, 10));
+    if (!isSupportedSession(session)) continue;
+
+    const sessionStart = local(session.startAt);
+    const sessionEnd = local(session.endAt);
+    const refDates = isHappyHour(session) ? [] : referenceDays(session, excluded, holidays);
+
+    for (const refDate of refDates) {
+      if (refDate < earliestDate) earliestDate = refDate;
     }
 
-    if (isHappyHour(session)) continue;
+    for (
+      let slot = sessionStart;
+      slot.epochMilliseconds < sessionEnd.epochMilliseconds;
+      slot = slot.add({ minutes: 30 })
+    ) {
+      priorityDays.add(instantString(slot.epochMilliseconds).slice(0, 10));
 
-    for (const refDate of referenceDays(session, excluded, holidays)) {
-      if (refDate < earliestDate) earliestDate = refDate;
-      const refStart = midnight(refDate).epochMilliseconds;
-      const refEnd = midnight(refDate).add({ days: 1 }).epochMilliseconds;
-      priorityDays.add(instantString(refStart).slice(0, 10));
-      priorityDays.add(instantString(addMilliseconds(refEnd, -1)).slice(0, 10));
+      const slotTime = slot.toPlainTime();
+      for (const refDate of refDates) {
+        const target = referenceTime(refDate, slotTime);
+        if (target !== null) {
+          priorityDays.add(instantString(target).slice(0, 10));
+        }
+      }
     }
   }
 
@@ -1038,11 +1062,32 @@ export function assembleDataset({
   };
 }
 
-async function fetchMissingSpansForMeter({
+function recordSettledSpan({
+  covered,
+  startMs,
+  endMs,
+  readings,
+  now,
+}: {
+  covered: readonly ReadingSpan[];
+  startMs: number;
+  endMs: number;
+  readings: readonly Reading[];
+  now: number;
+}): ReadingSpan[] {
+  const settledEnd = settledUpperBound({ startMs, endMs, readings, now });
+  return settledEnd > startMs
+    ? mergeSpans([...covered, [startMs, settledEnd]])
+    : mergeSpans(covered);
+}
+
+async function syncMeterReadings({
   key,
   token,
-  mpan,
+  point,
   existing,
+  historyStart,
+  end,
   startMs,
   endMs,
   incremental,
@@ -1050,60 +1095,126 @@ async function fetchMissingSpansForMeter({
   now,
 }: {
   key: string;
-  token?: string;
-  mpan: string;
-  existing: MeterReadingCache;
+  token: string;
+  point: MeterPoint;
+  existing: MeterReadingCache | null;
+  historyStart: string;
+  end: string;
   startMs: number;
   endMs: number;
   incremental: boolean;
   signal: AbortSignal;
   now: number;
 }): Promise<MeterReadingCache> {
-  const spans = incremental
-    ? incrementalSyncSpans({
-        start: startMs,
-        end: endMs,
-        covered: existing.covered,
-        readings: existing.readings,
+  const serials = uniqueSortedSerials(point);
+  const serialStillListed = existing !== null && serials.includes(existing.serial);
+
+  if (serialStillListed && existing) {
+    const spans = incremental
+      ? incrementalSyncSpans({
+          start: startMs,
+          end: endMs,
+          covered: existing.covered,
+          readings: existing.readings,
+          now,
+        })
+      : subtractCoveredSpans({ start: startMs, end: endMs, covered: existing.covered });
+
+    const otherSerials = incremental ? serials.filter((serial) => serial !== existing.serial) : [];
+
+    const [fetched, otherProbes] = await Promise.all([
+      Promise.all(
+        spans.map(async ([spanStart, spanEnd]) => ({
+          spanStart,
+          spanEnd,
+          readings: await fetchReadings(
+            key,
+            point.mpan,
+            existing.serial,
+            instantString(spanStart),
+            instantString(spanEnd),
+            signal,
+            token,
+          ),
+        })),
+      ),
+      Promise.all(
+        otherSerials.map((serial) =>
+          probeSerialLatest({ key, mpan: point.mpan, serial, signal, token }),
+        ),
+      ),
+    ]);
+
+    let readings = existing.readings;
+    let covered = mergeSpans(existing.covered);
+
+    for (const part of fetched) {
+      readings = mergeSpanReadings({
+        existing: readings,
+        incoming: part.readings,
+        spanStart: part.spanStart,
+        spanEnd: part.spanEnd,
+      });
+      covered = recordSettledSpan({
+        covered,
+        startMs: part.spanStart,
+        endMs: part.spanEnd,
+        readings,
         now,
-      })
-    : subtractCoveredSpans({ start: startMs, end: endMs, covered: existing.covered });
+      });
+    }
 
-  if (spans.length === 0) return existing;
-
-  const fetched = await Promise.all(
-    spans.map(async ([spanStart, spanEnd]) => ({
-      spanStart,
-      spanEnd,
-      readings: await fetchReadings(
+    const currentLatest = latestValidReadingEnd(readings);
+    const newerOther = pickLatestSerial(otherProbes);
+    if (
+      newerOther?.latest != null &&
+      (currentLatest === null || newerOther.latest > currentLatest)
+    ) {
+      const replacementReadings = await fetchReadings(
         key,
-        mpan,
-        existing.serial,
-        instantString(spanStart),
-        instantString(spanEnd),
+        point.mpan,
+        newerOther.serial,
+        historyStart,
+        end,
         signal,
         token,
-      ),
-    })),
-  );
+      );
+      return {
+        serial: newerOther.serial,
+        readings: replacementReadings,
+        covered: recordSettledSpan({
+          covered: [],
+          startMs,
+          endMs,
+          readings: replacementReadings,
+          now,
+        }),
+      };
+    }
 
-  let readings = existing.readings;
-  const newSpans: ReadingSpan[] = [...existing.covered];
-
-  for (const part of fetched) {
-    readings = mergeSpanReadings({
-      existing: readings,
-      incoming: part.readings,
-      spanStart: part.spanStart,
-      spanEnd: part.spanEnd,
-    });
-    newSpans.push([part.spanStart, part.spanEnd]);
+    return { serial: existing.serial, readings, covered };
   }
 
+  const resolved = await resolveMeterReadings({
+    key,
+    token,
+    point,
+    from: historyStart,
+    to: end,
+    signal,
+    now,
+  });
+
   return {
-    serial: existing.serial,
-    readings,
-    covered: mergeSpans(newSpans),
+    serial: resolved.serial,
+    readings: resolved.readings,
+    covered: recordSettledSpan({
+      covered: [],
+      startMs,
+      endMs,
+      readings: resolved.readings,
+      now,
+    }),
   };
 }
 
@@ -1135,108 +1246,68 @@ export async function loadRangeReadings({
   const { historyStart, end } = requiredHistoryWindow({ snapshot, from, to });
   const startMs = milliseconds(historyStart);
   const endMs = milliseconds(end);
-
-  const importSerialStillListed =
-    existingImport &&
-    snapshot.importPoint.meters.some((meter) => meter.serial_number === existingImport.serial);
-
   const exportPoint = snapshot.exportPoints.length === 1 ? snapshot.exportPoints[0] : null;
-  const exportSerialStillListed =
-    exportPoint &&
-    existingExport?.status === 'ready' &&
-    exportPoint.meters.some((meter) => meter.serial_number === existingExport.serial);
 
-  const runWithToken = async (activeToken: string) => {
-    const [importMeter, exportMeter] = await Promise.all([
-      (async (): Promise<MeterReadingCache> => {
-        if (importSerialStillListed && existingImport) {
-          return fetchMissingSpansForMeter({
+  const result = await runWithActiveToken({
+    key,
+    tokenProvider,
+    initialToken,
+    signal,
+    run: async (activeToken, fromCache) => {
+      const { controller: stageController, cleanup } = createStageController(signal);
+
+      try {
+        const [importMeter, exportMeter] = await Promise.all([
+          syncMeterReadings({
             key,
             token: activeToken,
-            mpan: snapshot.mpan,
-            existing: existingImport,
+            point: snapshot.importPoint,
+            existing: existingImport ?? null,
+            historyStart,
+            end,
             startMs,
             endMs,
             incremental,
-            signal,
+            signal: stageController.signal,
             now,
-          });
-        }
+          }),
+          optionalDependency<ExportMeterCache>(
+            async () => {
+              if (snapshot.exportPoints.length === 0) return { status: 'none' };
+              if (snapshot.exportPoints.length !== 1 || !exportPoint)
+                throw new Error('Ambiguous export meter points.');
 
-        const resolved = await resolveMeterReadings({
-          key,
-          token: activeToken,
-          point: snapshot.importPoint,
-          from: historyStart,
-          to: end,
-          signal,
-          now,
-        });
-
-        return {
-          serial: resolved.serial,
-          readings: resolved.readings,
-          covered: [[startMs, endMs]],
-        };
-      })(),
-      optionalDependency<ExportMeterCache>(async () => {
-        if (snapshot.exportPoints.length === 0) return { status: 'none' };
-        if (snapshot.exportPoints.length !== 1 || !exportPoint)
-          throw new Error('Ambiguous export meter points.');
-
-        if (exportSerialStillListed && existingExport?.status === 'ready') {
-          const updated = await fetchMissingSpansForMeter({
-            key,
-            token: activeToken,
-            mpan: exportPoint.mpan,
-            existing: existingExport,
-            startMs,
-            endMs,
-            incremental,
+              const updated = await syncMeterReadings({
+                key,
+                token: activeToken,
+                point: exportPoint,
+                existing: existingExport?.status === 'ready' ? existingExport : null,
+                historyStart,
+                end,
+                startMs,
+                endMs,
+                incremental,
+                signal: stageController.signal,
+                now,
+              });
+              return { status: 'ready', ...updated };
+            },
             signal,
-            now,
-          });
-          return { status: 'ready', ...updated };
-        }
+            fromCache,
+          ).then((outcome): ExportMeterCache =>
+            outcome.available ? outcome.value : { status: 'failed' },
+          ),
+        ]);
 
-        const resolved = await resolveMeterReadings({
-          key,
-          token: activeToken,
-          point: exportPoint,
-          from: historyStart,
-          to: end,
-          signal,
-          now,
-        });
-
-        return {
-          status: 'ready',
-          serial: resolved.serial,
-          readings: resolved.readings,
-          covered: [[startMs, endMs]],
-        };
-      }, signal).then((result): ExportMeterCache =>
-        result.available ? result.value : { status: 'failed' },
-      ),
-    ]);
-
-    return { importMeter, exportMeter, token: activeToken };
-  };
-
-  const result = tokenProvider
-    ? await withKrakenToken({
-        key,
-        tokenProvider,
-        signal,
-        run: (resolvedToken) => runWithToken(resolvedToken),
-      })
-    : initialToken
-      ? await runWithToken(initialToken)
-      : await withKrakenToken({
-          key,
-          signal,
-          run: (resolvedToken) => runWithToken(resolvedToken),
-        });
+        return { importMeter, exportMeter, token: activeToken };
+      } catch (error) {
+        if (!signal.aborted) stageController.abort(error);
+        throw error;
+      } finally {
+        cleanup();
+      }
+    },
+  });
 
   const assembled = assembleDataset({
     snapshot,
@@ -1253,34 +1324,6 @@ export async function loadRangeReadings({
     exportMeter: result.exportMeter,
     token: result.token,
   };
-}
-
-export async function loadBaseDataset(
-  options: LoadOptions,
-  signal: AbortSignal,
-  deps?: LoadDependencies,
-): Promise<BaseDatasetResult> {
-  const { snapshot, token } = await loadAccountSnapshot({
-    key: options.key,
-    account: options.account,
-    region: options.region,
-    signal,
-    tokenProvider: deps?.tokenProvider,
-    loadHolidays: deps?.loadHolidays,
-  });
-
-  const result = await loadRangeReadings({
-    key: options.key,
-    snapshot,
-    from: options.from,
-    to: options.to,
-    signal,
-    tokenProvider: deps?.tokenProvider,
-    initialToken: token,
-    now: deps?.now,
-  });
-
-  return { dataset: result.dataset, homeMiniJob: result.homeMiniJob };
 }
 
 export async function loadDataset(

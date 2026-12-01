@@ -17,6 +17,7 @@ import {
 import {
   applyHomeMiniResult,
   fetchHomeMiniTelemetry,
+  mergeHomeMiniCache,
   type HomeMiniJob,
   type HomeMiniPendingRange,
 } from '../api/homeMini';
@@ -32,6 +33,7 @@ import type { Dataset, Reading } from '../domain/types';
 interface Request {
   options: LoadOptions;
   scope: number;
+  refreshId: number;
 }
 
 interface AccountIdentity {
@@ -51,30 +53,34 @@ interface LoadedBase {
   homeMiniJob: HomeMiniJob | null;
   happyHourTokens: number | null;
   revision: number;
+  cachedHomeMini: Reading[];
 }
 
 interface ScopeDataCache {
   scope: number;
-  snapshot: AccountSnapshot | null;
-  importMeter: MeterReadingCache | null;
-  exportMeter: ExportMeterCache | null;
+  snapshot: AccountSnapshot;
+  importMeter: MeterReadingCache;
+  exportMeter: ExportMeterCache;
   homeMini: { serial: string; readings: Reading[] } | null;
 }
 
-interface HydratedView {
+interface HydratedCacheState {
   scope: number;
-  from: string;
-  to: string;
-  region: string;
-  dataset: Dataset;
-  happyHourTokens: number | null;
+  cached: CachedAccountEntry;
 }
 
 const HOLIDAYS_TTL_HOURS = 1;
 
 const queryKey = (request: Request | null) =>
   request
-    ? ['sessions', request.scope, request.options.region, request.options.from, request.options.to]
+    ? [
+        'sessions',
+        request.scope,
+        request.refreshId,
+        request.options.region,
+        request.options.from,
+        request.options.to,
+      ]
     : ['sessions', 'idle'];
 
 function buildHydratedDataset({
@@ -114,10 +120,10 @@ export function useSessionData(
   const [request, setRequest] = useState<Request | null>(() => {
     const options = initialOptions();
 
-    return options ? { options, scope: 1 } : null;
+    return options ? { options, scope: 1, refreshId: 0 } : null;
   });
 
-  const [hydratedView, setHydratedView] = useState<HydratedView | null>(null);
+  const [hydratedCache, setHydratedCache] = useState<HydratedCacheState | null>(null);
 
   const identity = useRef<AccountIdentity | null>(null);
   if (identity.current === null && request) {
@@ -130,7 +136,10 @@ export function useSessionData(
   }
 
   const scopeCache = useRef<ScopeDataCache | null>(null);
-  const forceRefreshRef = useRef(false);
+  const committedRefreshRef = useRef<{ scope: number; refreshId: number }>({
+    scope: request ? 1 : 0,
+    refreshId: 0,
+  });
   const nextScope = useRef(request ? 1 : 0);
   const nextRevision = useRef(0);
   const activeScope = useRef<number | null>(request ? request.scope : null);
@@ -141,6 +150,29 @@ export function useSessionData(
     },
     [],
   );
+
+  function persistScopeCache({
+    account,
+    key,
+    cache,
+  }: {
+    account: string;
+    key: string;
+    cache: ScopeDataCache;
+  }) {
+    scopeCache.current = cache;
+    void writeAccountCache({
+      account,
+      key,
+      entry: {
+        cachedAt: Temporal.Now.instant().toString(),
+        snapshot: cache.snapshot,
+        importMeter: cache.importMeter,
+        exportMeter: cache.exportMeter,
+        homeMini: cache.homeMini,
+      },
+    });
+  }
 
   const query = useQuery<LoadedBase>({
     queryKey: queryKey(request),
@@ -158,12 +190,15 @@ export function useSessionData(
               homeMiniJob: null,
               happyHourTokens: null,
               revision,
+              cachedHomeMini: [],
             };
           }
 
           const requestScope = request.scope;
-          const forceRefresh = forceRefreshRef.current;
-          forceRefreshRef.current = false;
+          const needsFullRefresh =
+            request.refreshId > 0 &&
+            (committedRefreshRef.current.scope !== requestScope ||
+              committedRefreshRef.current.refreshId < request.refreshId);
 
           const tokenProvider =
             identity.current?.scope === requestScope ? identity.current.tokenProvider : undefined;
@@ -190,7 +225,7 @@ export function useSessionData(
 
           // On in-session range changes, reuse the cached account snapshot and already-loaded
           // meter readings without re-fetching account metadata or re-probing meters.
-          if (!forceRefresh && inMemory?.snapshot && inMemory.importMeter && inMemory.exportMeter) {
+          if (!needsFullRefresh && inMemory) {
             const rangeResult = await loadRangeReadings({
               key: request.options.key,
               snapshot: inMemory.snapshot,
@@ -203,24 +238,28 @@ export function useSessionData(
               incremental: false,
             });
 
-            if (activeScope.current === requestScope && !signal.aborted) {
-              scopeCache.current = {
-                scope: requestScope,
-                snapshot: inMemory.snapshot,
-                importMeter: rangeResult.importMeter,
-                exportMeter: rangeResult.exportMeter,
-                homeMini: inMemory.homeMini,
-              };
+            const preservedHomeMini =
+              inMemory.homeMini && inMemory.homeMini.serial === rangeResult.importMeter.serial
+                ? {
+                    serial: rangeResult.importMeter.serial,
+                    readings: mergeHomeMiniCache({
+                      existing: inMemory.homeMini.readings,
+                      incoming: [],
+                      standardImports: rangeResult.importMeter.readings,
+                    }),
+                  }
+                : null;
 
-              void writeAccountCache({
+            if (activeScope.current === requestScope && !signal.aborted) {
+              persistScopeCache({
                 account: request.options.account,
                 key: request.options.key,
-                entry: {
-                  cachedAt: Temporal.Now.instant().toString(),
+                cache: {
+                  scope: requestScope,
                   snapshot: inMemory.snapshot,
                   importMeter: rangeResult.importMeter,
                   exportMeter: rangeResult.exportMeter,
-                  homeMini: inMemory.homeMini,
+                  homeMini: preservedHomeMini,
                 },
               });
             }
@@ -230,11 +269,12 @@ export function useSessionData(
               homeMiniJob: rangeResult.homeMiniJob,
               happyHourTokens: inMemory.snapshot.happyHourTokens,
               revision,
+              cachedHomeMini: preservedHomeMini?.readings ?? [],
             };
           }
 
           let diskCached: CachedAccountEntry | null = null;
-          if (!forceRefresh) {
+          if (!needsFullRefresh) {
             diskCached = await readAccountCache({
               account: request.options.account,
               key: request.options.key,
@@ -242,79 +282,79 @@ export function useSessionData(
             signal.throwIfAborted();
 
             if (diskCached && activeScope.current === requestScope) {
-              setHydratedView({
-                scope: requestScope,
-                from: request.options.from,
-                to: request.options.to,
-                region: request.options.region,
-                dataset: buildHydratedDataset({
-                  cached: diskCached,
-                  from: request.options.from,
-                  to: request.options.to,
-                }),
-                happyHourTokens: diskCached.snapshot.happyHourTokens,
-              });
+              setHydratedCache({ scope: requestScope, cached: diskCached });
             }
           }
 
-          const { snapshot, token } = await loadAccountSnapshot({
-            key: request.options.key,
-            account: request.options.account,
-            region: request.options.region,
-            signal,
-            tokenProvider,
-            loadHolidays,
-          });
+          try {
+            const { snapshot, token } = await loadAccountSnapshot({
+              key: request.options.key,
+              account: request.options.account,
+              region: request.options.region,
+              signal,
+              tokenProvider,
+              loadHolidays,
+            });
 
-          const rangeResult = await loadRangeReadings({
-            key: request.options.key,
-            snapshot,
-            from: request.options.from,
-            to: request.options.to,
-            signal,
-            tokenProvider,
-            initialToken: token,
-            existingImport: !forceRefresh ? diskCached?.importMeter : null,
-            existingExport: !forceRefresh ? diskCached?.exportMeter : null,
-            incremental: Boolean(!forceRefresh && diskCached),
-          });
+            const rangeResult = await loadRangeReadings({
+              key: request.options.key,
+              snapshot,
+              from: request.options.from,
+              to: request.options.to,
+              signal,
+              tokenProvider,
+              initialToken: token,
+              existingImport: !needsFullRefresh ? diskCached?.importMeter : null,
+              existingExport: !needsFullRefresh ? diskCached?.exportMeter : null,
+              incremental: Boolean(!needsFullRefresh && diskCached),
+            });
 
-          if (activeScope.current === requestScope && !signal.aborted) {
             const preservedHomeMini =
-              !forceRefresh &&
+              !needsFullRefresh &&
               diskCached?.homeMini &&
               diskCached.homeMini.serial === rangeResult.importMeter.serial
-                ? diskCached.homeMini
+                ? {
+                    serial: rangeResult.importMeter.serial,
+                    readings: mergeHomeMiniCache({
+                      existing: diskCached.homeMini.readings,
+                      incoming: [],
+                      standardImports: rangeResult.importMeter.readings,
+                    }),
+                  }
                 : null;
 
-            scopeCache.current = {
-              scope: requestScope,
-              snapshot,
-              importMeter: rangeResult.importMeter,
-              exportMeter: rangeResult.exportMeter,
-              homeMini: preservedHomeMini,
+            if (activeScope.current === requestScope && !signal.aborted) {
+              committedRefreshRef.current = {
+                scope: requestScope,
+                refreshId: request.refreshId,
+              };
+              setHydratedCache(null);
+              persistScopeCache({
+                account: request.options.account,
+                key: request.options.key,
+                cache: {
+                  scope: requestScope,
+                  snapshot,
+                  importMeter: rangeResult.importMeter,
+                  exportMeter: rangeResult.exportMeter,
+                  homeMini: preservedHomeMini,
+                },
+              });
+            }
+
+            return {
+              dataset: rangeResult.dataset,
+              homeMiniJob: rangeResult.homeMiniJob,
+              happyHourTokens: snapshot.happyHourTokens,
+              revision,
+              cachedHomeMini: preservedHomeMini?.readings ?? [],
             };
-            setHydratedView(null);
-
-            void writeAccountCache({
-              account: request.options.account,
-              key: request.options.key,
-              entry: {
-                cachedAt: Temporal.Now.instant().toString(),
-                snapshot,
-                importMeter: rangeResult.importMeter,
-                exportMeter: rangeResult.exportMeter,
-                homeMini: preservedHomeMini,
-              },
-            });
+          } catch (error) {
+            if (!signal.aborted && activeScope.current === requestScope) {
+              setHydratedCache(null);
+            }
+            throw error;
           }
-
-          return {
-            dataset: rangeResult.dataset,
-            homeMiniJob: rangeResult.homeMiniJob,
-            happyHourTokens: snapshot.happyHourTokens,
-            revision,
-          };
         }
       : skipToken,
   });
@@ -328,6 +368,7 @@ export function useSessionData(
         ? [
             'home-mini',
             request.scope,
+            request.refreshId,
             request.options.region,
             request.options.from,
             request.options.to,
@@ -355,29 +396,30 @@ export function useSessionData(
             if (
               activeScope.current === requestScope &&
               !signal.aborted &&
-              currentCache?.scope === requestScope &&
-              currentCache.snapshot &&
-              currentCache.importMeter &&
-              currentCache.exportMeter
+              currentCache?.scope === requestScope
             ) {
-              const { snapshot, importMeter, exportMeter } = currentCache;
-              const updatedHomeMini = {
-                serial: importMeter.serial,
-                readings: result.readings,
-              };
-              scopeCache.current = {
-                ...currentCache,
-                homeMini: updatedHomeMini,
-              };
+              const existingMini =
+                currentCache.homeMini &&
+                currentCache.homeMini.serial === currentCache.importMeter.serial
+                  ? currentCache.homeMini.readings
+                  : [];
 
-              void writeAccountCache({
+              const mergedReadings = mergeHomeMiniCache({
+                existing: existingMini,
+                incoming: result.readings,
+                standardImports: currentCache.importMeter.readings,
+              });
+
+              const updatedHomeMini =
+                mergedReadings.length > 0
+                  ? { serial: currentCache.importMeter.serial, readings: mergedReadings }
+                  : null;
+
+              persistScopeCache({
                 account: request.options.account,
                 key: request.options.key,
-                entry: {
-                  cachedAt: Temporal.Now.instant().toString(),
-                  snapshot,
-                  importMeter,
-                  exportMeter,
+                cache: {
+                  ...currentCache,
                   homeMini: updatedHomeMini,
                 },
               });
@@ -388,22 +430,43 @@ export function useSessionData(
         : skipToken,
   });
 
-  const activeHydrated =
-    request !== null &&
-    base === null &&
-    !query.isError &&
-    hydratedView !== null &&
-    hydratedView.scope === request.scope &&
-    hydratedView.from === request.options.from &&
-    hydratedView.to === request.options.to &&
-    hydratedView.region === request.options.region
-      ? hydratedView
-      : null;
+  const activeHydrated = useMemo(() => {
+    if (
+      request === null ||
+      base !== null ||
+      query.isError ||
+      hydratedCache === null ||
+      hydratedCache.scope !== request.scope
+    ) {
+      return null;
+    }
+
+    return {
+      dataset: buildHydratedDataset({
+        cached: hydratedCache.cached,
+        from: request.options.from,
+        to: request.options.to,
+      }),
+      happyHourTokens: hydratedCache.cached.snapshot.happyHourTokens,
+    };
+  }, [request, base, query.isError, hydratedCache]);
 
   const data = useMemo(() => {
     if (base) {
-      if (!homeMini.data) return base.dataset;
-      return applyHomeMiniResult(base.dataset, homeMini.data);
+      const mergedFallback = homeMini.data
+        ? mergeHomeMiniCache({
+            existing: base.cachedHomeMini,
+            incoming: homeMini.data.readings,
+            standardImports: base.dataset.imports,
+          })
+        : base.cachedHomeMini;
+
+      if (mergedFallback.length === 0 && !homeMini.data?.unavailable) return base.dataset;
+
+      return applyHomeMiniResult(base.dataset, {
+        readings: mergedFallback,
+        unavailable: homeMini.data?.unavailable ?? false,
+      });
     }
     return activeHydrated?.dataset ?? null;
   }, [base, homeMini.data, activeHydrated]);
@@ -431,21 +494,26 @@ export function useSessionData(
         : skipToken,
   });
 
-  function reset(forget = false) {
+  function reset(forget = false, onCacheError?: (error: Error) => void): void {
     activeScope.current = null;
     scopeCache.current = null;
-    forceRefreshRef.current = false;
-    setHydratedView(null);
+    setHydratedCache(null);
     void client.cancelQueries({ queryKey: ['sessions'] });
     void client.cancelQueries({ queryKey: ['home-mini'] });
     void client.cancelQueries({ queryKey: ['happy-hour-tokens'] });
+    client.removeQueries({ queryKey: ['sessions'] });
+    client.removeQueries({ queryKey: ['home-mini'] });
     setRequest(null);
 
     if (forget) {
       identity.current?.tokenProvider.clear();
       client.clear();
       identity.current = null;
-      if (!load) void clearAccountCache().catch(() => {});
+      if (!load) {
+        void clearAccountCache().catch((error: unknown) => {
+          if (error instanceof Error) onCacheError?.(error);
+        });
+      }
     }
   }
 
@@ -455,7 +523,7 @@ export function useSessionData(
     if (!current || current.key !== options.key || current.account !== options.account) {
       current?.tokenProvider.clear();
       scopeCache.current = null;
-      setHydratedView(null);
+      setHydratedCache(null);
       void client.cancelQueries();
       client.clear();
       if (!load && current) void clearAccountCache().catch(() => {});
@@ -465,27 +533,26 @@ export function useSessionData(
         scope: (nextScope.current = decimal(nextScope.current).plus(1).toNumber()),
         tokenProvider: createKrakenTokenProvider({ key: options.key }),
       };
+      committedRefreshRef.current = { scope: current.scope, refreshId: 0 };
     }
 
     activeScope.current = current.scope;
 
     const isManualRefresh = request?.scope === current.scope;
+    const nextRefreshId = isManualRefresh ? decimal(request.refreshId).plus(1).toNumber() : 0;
+
     if (isManualRefresh) {
-      forceRefreshRef.current = true;
       scopeCache.current = null;
-      setHydratedView(null);
-      void client.cancelQueries({ queryKey: ['home-mini'] });
+      setHydratedCache(null);
+      void client.cancelQueries({ queryKey: ['sessions', current.scope] });
+      void client.cancelQueries({ queryKey: ['home-mini', current.scope] });
+      client.removeQueries({ queryKey: ['sessions', current.scope] });
+      client.removeQueries({ queryKey: ['home-mini', current.scope] });
       if (load) void tokens.refetch();
     }
 
     identity.current = current;
-    const next = { options, scope: current.scope };
-
-    if (JSON.stringify(queryKey(next)) === JSON.stringify(queryKey(request))) {
-      void query.refetch();
-    } else {
-      setRequest(next);
-    }
+    setRequest({ options, scope: current.scope, refreshId: nextRefreshId });
   }
 
   function changeRange(from: string, to: string) {
@@ -505,7 +572,7 @@ export function useSessionData(
 
   const happyHourTokensLoading = load
     ? request !== null && tokens.isPending && tokens.isFetching
-    : request !== null && !base && !activeHydrated && query.isFetching;
+    : false;
 
   return {
     changeRange,

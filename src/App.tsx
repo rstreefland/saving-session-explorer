@@ -123,8 +123,8 @@ function SessionLens({ load }: AppProps) {
   const homeMiniPendingRange = demo ? null : remote.homeMiniPendingRange;
   const error = validationError || remote.error;
 
-  function reset(forget = false) {
-    remote.reset(forget);
+  function reset(forget = false, onCacheError?: (error: Error) => void) {
+    remote.reset(forget, onCacheError);
     setDemo(null);
     setValidationError('');
   }
@@ -178,7 +178,7 @@ function SessionLens({ load }: AppProps) {
         <PublicIntro collapsible={!demo && (remote.data !== null || remote.busy)} />
         <ConnectionForm
           onConnect={connect}
-          onForget={() => reset(true)}
+          onForget={(onCacheError) => reset(true, onCacheError)}
           onDemo={() => {
             reset();
             setDemo(demoDataset(true));

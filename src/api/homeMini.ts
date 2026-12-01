@@ -164,6 +164,33 @@ export function mergeHomeMini(
   });
 }
 
+export function mergeHomeMiniCache({
+  existing,
+  incoming,
+  standardImports,
+}: {
+  existing: readonly Reading[];
+  incoming: readonly Reading[];
+  standardImports: readonly Reading[];
+}): Reading[] {
+  const standardTimes = new Set(
+    standardImports.map((reading) => milliseconds(reading.interval_start)),
+  );
+  const byStart = new Map<number, Reading>();
+
+  for (const reading of existing) {
+    const time = milliseconds(reading.interval_start);
+    if (!standardTimes.has(time)) byStart.set(time, reading);
+  }
+
+  for (const reading of incoming) {
+    const time = milliseconds(reading.interval_start);
+    if (!standardTimes.has(time)) byStart.set(time, reading);
+  }
+
+  return [...byStart.values()];
+}
+
 function missingHomeMiniWindows({
   from,
   to,
@@ -183,6 +210,7 @@ function missingHomeMiniWindows({
   const toTime = milliseconds(to);
   const start = roundHalfHour(fromTime > oldest ? fromTime : oldest, 'ceil');
   const end = roundHalfHour(toTime < now ? toTime : now, 'floor');
+  if (start >= end) return [];
   const occupied = new Set(readings.map((r) => milliseconds(r.interval_start)));
   const windows: HomeMiniWindow[] = [];
 
@@ -338,11 +366,7 @@ export async function fetchHomeMiniTelemetry({
       }),
     );
 
-    if (signal.aborted) {
-      const rejected = settled.find((item) => item.status === 'rejected');
-      if (rejected && rejected.status === 'rejected') throw rejected.reason;
-      signal.throwIfAborted();
-    }
+    signal.throwIfAborted();
 
     let failed = false;
     for (const outcome of settled) {

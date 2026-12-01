@@ -15,14 +15,19 @@ import {
   fetchReadings,
   graphql,
   incrementalSyncSpans,
+  loadAccountSnapshot,
   loadDataset,
+  loadRangeReadings,
   mergeSpanReadings,
   mergeSpans,
   selectMeter,
+  settledUpperBound,
   subtractCoveredSpans,
   AUTH,
   GRAPHQL,
 } from './client';
+import { createKrakenTokenProvider } from './krakenAuth';
+import { createMemoryIndexedDb } from '../test/memoryIndexedDb';
 
 const signal = () => new AbortController().signal;
 
@@ -377,8 +382,8 @@ describe('dataset orchestration', () => {
 
     const historyCalls = calls.filter((url) => url.includes('period_from='));
 
-    expect(historyCalls).toHaveLength(2);
-    expect(historyCalls.some((url) => url.includes('/meters/REPLACEMENT/'))).toBe(true);
+    expect(historyCalls).toHaveLength(1);
+    expect(historyCalls[0]).toContain('/meters/REPLACEMENT/');
     expect(data.imports).toEqual([reading]);
   });
 
@@ -1176,7 +1181,10 @@ it('reuses account snapshot and covered readings on range changes, shares one Kr
 
   await userEvent.click(screen.getByRole('button', { name: 'Custom dates' }));
   fireEvent.change(screen.getByLabelText('From'), {
-    target: { value: '2026-11-15' },
+    target: { value: '2026-11-05' },
+  });
+  fireEvent.change(screen.getByLabelText('To'), {
+    target: { value: '2026-11-20' },
   });
   await userEvent.click(screen.getByRole('button', { name: 'Apply dates' }));
   await waitFor(() =>
@@ -1597,5 +1605,297 @@ describe('reading span helpers', () => {
         now,
       }),
     ).toEqual([[mid, end]]);
+  });
+
+  it('caps settledUpperBound before future half-hours and unsettled recent DCC tails', () => {
+    const startMs = Temporal.Instant.from('2026-11-01T00:00:00Z').epochMilliseconds;
+    const settledEnd = Temporal.Instant.from('2026-11-14T00:00:00Z').epochMilliseconds;
+    const endMs = Temporal.Instant.from('2026-11-16T00:00:00Z').epochMilliseconds;
+    const visitOneNow = Temporal.Instant.from('2026-11-15T09:00:00Z').epochMilliseconds;
+
+    const readings: Reading[] = [];
+    for (let t = startMs; t < settledEnd; t = decimal(t).plus(1_800_000).toNumber()) {
+      readings.push({
+        interval_start: Temporal.Instant.fromEpochMilliseconds(t).toString(),
+        interval_end: Temporal.Instant.fromEpochMilliseconds(
+          decimal(t).plus(1_800_000).toNumber(),
+        ).toString(),
+        consumption: '0.2',
+      });
+    }
+
+    const upper = settledUpperBound({ startMs, endMs, readings, now: visitOneNow });
+    expect(upper).toBe(settledEnd);
+
+    const visitTwoNow = Temporal.Instant.from('2026-11-24T12:00:00Z').epochMilliseconds;
+    const visitTwoEnd = Temporal.Instant.from('2026-11-25T00:00:00Z').epochMilliseconds;
+    expect(
+      incrementalSyncSpans({
+        start: startMs,
+        end: visitTwoEnd,
+        covered: [[startMs, upper]],
+        readings,
+        now: visitTwoNow,
+      }),
+    ).toEqual([[settledEnd, visitTwoEnd]]);
+  });
+});
+
+describe('review hardening regressions', () => {
+  it('probes first without double-fetching full history for historical ranges ending in the past', async () => {
+    const oldReading = {
+      ...reading,
+      interval_start: '2025-01-01T00:00:00Z',
+      interval_end: '2025-01-01T00:30:00Z',
+    };
+    const calls = setup({
+      meters: 2,
+      meterReadings: { ABC: [oldReading], REPLACEMENT: [reading] },
+    });
+
+    await loadDataset({ ...options, from: '2026-09-01', to: '2026-09-15' }, signal(), {
+      now: Temporal.Instant.from('2026-11-30T12:00:00Z').epochMilliseconds,
+    });
+
+    const historyCalls = calls.filter((url) => url.includes('period_from='));
+    expect(historyCalls).toHaveLength(1);
+    expect(historyCalls[0]).toContain('/meters/REPLACEMENT/');
+  });
+
+  it('retries once with a fresh Kraken JWT when an export fetch returns 401 on a cached token', async () => {
+    setup({ exports: true });
+    const ordinaryFetch = vi.mocked(fetch).getMockImplementation();
+    if (!ordinaryFetch) throw new Error('Expected fetch fixture');
+
+    let tokenIndex = 0;
+    let exportAttempts = 0;
+
+    vi.mocked(fetch).mockImplementation(async (input, init) => {
+      const url = String(input);
+      const body = String(init?.body ?? '');
+      if (url === AUTH && body.includes('obtainKrakenToken')) {
+        tokenIndex = decimal(tokenIndex).plus(1).toNumber();
+        return response({
+          data: { obtainKrakenToken: { token: tokenIndex === 1 ? 'jwt-stale' : 'jwt' } },
+        });
+      }
+      if (url.includes('/meters/EXP/consumption/')) {
+        exportAttempts = decimal(exportAttempts).plus(1).toNumber();
+        if (exportAttempts === 1) return response({}, 401);
+        return response({ results: [reading], next: null });
+      }
+      return ordinaryFetch(input, init);
+    });
+
+    const tokenProvider = createKrakenTokenProvider({ key: options.key });
+    const { snapshot } = await loadAccountSnapshot({
+      key: options.key,
+      account: options.account,
+      region: options.region,
+      signal: signal(),
+      tokenProvider,
+    });
+
+    const startMs = Temporal.Instant.from('2026-09-30T23:00:00Z').epochMilliseconds;
+    const endMs = Temporal.Instant.from('2026-11-02T00:00:00Z').epochMilliseconds;
+
+    const result = await loadRangeReadings({
+      key: options.key,
+      snapshot,
+      from: options.from,
+      to: options.to,
+      signal: signal(),
+      tokenProvider,
+      existingImport: { serial: 'ABC', readings: [reading], covered: [[startMs, endMs]] },
+      existingExport: null,
+      now: endMs,
+    });
+
+    expect(exportAttempts).toBe(2);
+    expect(tokenIndex).toBe(2);
+    expect(result.exportMeter.status).toBe('ready');
+    expect(result.dataset.baselineIssues).toEqual([]);
+  });
+
+  it('isolates AccountContext smartImportElectricityMeter errors without falling back to REST /accounts/', async () => {
+    setup();
+    const ordinaryFetch = vi.mocked(fetch).getMockImplementation();
+    if (!ordinaryFetch) throw new Error('Expected fetch fixture');
+
+    let restAccountCalls = 0;
+    vi.mocked(fetch).mockImplementation(async (input, init) => {
+      const url = String(input);
+      const body = String(init?.body ?? '');
+      if (url.includes('/accounts/')) {
+        restAccountCalls = decimal(restAccountCalls).plus(1).toNumber();
+      }
+      if (url === AUTH && body.includes('AccountContext')) {
+        return response({
+          data: {
+            account: {
+              number: 'A-123',
+              billingName: 'Test Holder',
+              properties: [
+                {
+                  electricityMeterPoints: [
+                    {
+                      mpan: '123',
+                      direction: 'IMPORT',
+                      meters: [{ serialNumber: 'ABC', smartImportElectricityMeter: null }],
+                    },
+                  ],
+                },
+              ],
+            },
+          },
+          errors: [
+            {
+              path: [
+                'account',
+                'properties',
+                0,
+                'electricityMeterPoints',
+                0,
+                'meters',
+                0,
+                'smartImportElectricityMeter',
+              ],
+              message: 'Telemetry metadata unavailable',
+            },
+          ],
+        });
+      }
+      return ordinaryFetch(input, init);
+    });
+
+    const data = await loadDataset(options, signal());
+    expect(restAccountCalls).toBe(0);
+    expect(data.meterSerials?.import).toBe('ABC');
+  });
+
+  it('isolates tokenBalance authorization errors and retries without tokenBalance if account bubbles null', async () => {
+    setup();
+    const ordinaryFetch = vi.mocked(fetch).getMockImplementation();
+    if (!ordinaryFetch) throw new Error('Expected fetch fixture');
+
+    let sessionsCalls = 0;
+    vi.mocked(fetch).mockImplementation(async (input, init) => {
+      const url = String(input);
+      const body = String(init?.body ?? '');
+      if (url === GRAPHQL) {
+        sessionsCalls = decimal(sessionsCalls).plus(1).toNumber();
+        if (body.includes('tokenBalance')) {
+          return response({
+            data: {
+              savingSessions: {
+                events: [],
+                eventCount: 0,
+                account: null,
+              },
+            },
+            errors: [
+              {
+                path: ['savingSessions', 'account', 'tokenBalance'],
+                extensions: { errorType: 'AUTHORIZATION' },
+                message: 'Forbidden',
+              },
+            ],
+          });
+        }
+      }
+      return ordinaryFetch(input, init);
+    });
+
+    const { snapshot } = await loadAccountSnapshot({
+      key: options.key,
+      account: options.account,
+      region: options.region,
+      signal: signal(),
+    });
+
+    expect(sessionsCalls).toBe(2);
+    expect(snapshot.mpan).toBe('123');
+    expect(snapshot.happyHourTokens).toBeNull();
+  });
+
+  it('hydrates immediately from IndexedDB on reload, runs incremental sync, preserves Home Mini, and surfaces cache deletion errors on forget', async () => {
+    const idb = createMemoryIndexedDb();
+    vi.stubGlobal('indexedDB', idb.factory);
+    vi.spyOn(Temporal.Now, 'instant').mockReturnValue(
+      Temporal.Instant.from('2026-11-06T12:00:00Z'),
+    );
+    vi.spyOn(Temporal.Now, 'plainDateISO').mockReturnValue(Temporal.PlainDate.from('2026-11-06'));
+
+    const fixture = precisionFixture(true);
+    const missingDay = '2026-11-04';
+    const missingReading = fixture.imports.find((r) => r.interval_start.startsWith(missingDay))!;
+    const standardWithoutDay = fixture.imports.filter(
+      (r) => !r.interval_start.startsWith(missingDay),
+    );
+
+    setup({
+      tokenBalance: 5,
+      joinedEvents: fixture.sessions,
+      meterReadings: { ABC: standardWithoutDay },
+      rewardRate: '80',
+      homeMiniTelemetry: {
+        [missingDay]: [{ readAt: missingReading.interval_start, consumptionDelta: '100.5' }],
+      },
+    });
+
+    localStorage.setItem('session-lens.api-key', 'synthetic-key');
+    localStorage.setItem('session-lens.account-number', 'A-123');
+
+    const firstMount = render(createElement(App));
+    expect(
+      await screen.findByRole('table', { name: 'Power down session history' }),
+    ).toBeInTheDocument();
+    await waitFor(() =>
+      expect(screen.getAllByRole('button', { name: 'Provisional reading' }).length).toBeGreaterThan(
+        0,
+      ),
+    );
+    await waitFor(() =>
+      expect(idb.stores.get('saving-session-explorer-cache:accounts')?.size).toBe(1),
+    );
+    firstMount.unmount();
+
+    let releaseBackgroundAuth: ((res: Response) => void) | null = null;
+    const ordinaryFetch = vi.mocked(fetch).getMockImplementation();
+    if (!ordinaryFetch) throw new Error('Expected fetch fixture');
+    const secondMountConsumptionUrls: string[] = [];
+
+    vi.mocked(fetch).mockImplementation(async (input, init) => {
+      const url = String(input);
+      const body = String(init?.body ?? '');
+      if (url === AUTH && body.includes('obtainKrakenToken') && releaseBackgroundAuth === null) {
+        return new Promise<Response>((resolve) => {
+          releaseBackgroundAuth = resolve;
+        });
+      }
+      if (url.includes('/consumption/')) {
+        secondMountConsumptionUrls.push(url);
+      }
+      return ordinaryFetch(input, init);
+    });
+
+    render(createElement(App));
+    expect(
+      await screen.findByRole('table', { name: 'Power down session history' }),
+    ).toBeInTheDocument();
+    expect(screen.getAllByRole('button', { name: 'Provisional reading' }).length).toBeGreaterThan(
+      0,
+    );
+
+    releaseBackgroundAuth!(response({ data: { obtainKrakenToken: { token: 'jwt' } } }));
+    await waitFor(() => expect(secondMountConsumptionUrls.length).toBeGreaterThan(0));
+    expect(secondMountConsumptionUrls[0]).toContain('period_from=2026-10-30');
+    expect(secondMountConsumptionUrls[0]).not.toContain('period_from=2026-10-08');
+
+    idb.setFailDelete(true);
+    await userEvent.click(screen.getByRole('button', { name: 'Forget account' }));
+    expect(await screen.findByRole('alert')).toHaveTextContent(
+      'cached readings could not be removed',
+    );
   });
 });

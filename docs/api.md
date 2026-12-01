@@ -9,16 +9,16 @@ All network requests run directly from the browser and are restricted by the pro
 
 ## Endpoints and authentication
 
-| Endpoint                                                                          | Auth                           | Purpose                                                                                                   | Required?             |
-| --------------------------------------------------------------------------------- | ------------------------------ | --------------------------------------------------------------------------------------------------------- | --------------------- |
-| `POST https://api.oegb-kraken.energy/v1/graphql/`                                 | API key (`obtainKrakenToken`)  | Exchange API key for a Kraken JWT (shared in-memory per account scope)                                    | Required              |
-| `POST https://api.backend.octopus.energy/v1/graphql/`                             | Kraken JWT                     | Saving Sessions calendar, `eventCount`, signed-up MPAN, joined events, and optional `tokenBalance`        | Required              |
-| `POST https://api.oegb-kraken.energy/v1/graphql/`                                 | Kraken JWT                     | Account number, billing name, property meter points, directions, serials, and Home Mini `deviceId`        | Optional (falls back) |
-| `GET https://api.oegb-kraken.energy/v1/accounts/{account}/`                       | Kraken JWT (or Basic fallback) | Fallback property and electricity meter point lookup when GraphQL `properties` is unavailable             | Fallback only         |
-| `GET https://api.oegb-kraken.energy/v1/electricity-meter-points/.../consumption/` | Kraken JWT (`JWT <token>`)     | Half-hourly import (and optional linked export) kWh readings                                              | Import yes; export no |
-| `GET https://www.gov.uk/bank-holidays.json`                                       | None                           | UK bank holiday dates by region (cached in memory for 1 hour)                                             | Optional (baselines)  |
-| `POST https://api.oegb-kraken.energy/v1/graphql/`                                 | Kraken JWT                     | Home Mini daily half-hourly Wh telemetry (and `deviceId` lookup when unpreloaded)                         | Optional              |
-| `POST https://api.backend.octopus.energy/v1/graphql/`                             | Kraken JWT (shared cache)      | Standalone Happy Hours `tokenBalance` helper (used only when custom loaders bypass `loadAccountSnapshot`) | Optional              |
+| Endpoint                                                                          | Auth                          | Purpose                                                                                                   | Required?             |
+| --------------------------------------------------------------------------------- | ----------------------------- | --------------------------------------------------------------------------------------------------------- | --------------------- |
+| `POST https://api.oegb-kraken.energy/v1/graphql/`                                 | API key (`obtainKrakenToken`) | Exchange API key for a Kraken JWT (shared in-memory per account scope)                                    | Required              |
+| `POST https://api.backend.octopus.energy/v1/graphql/`                             | Kraken JWT                    | Saving Sessions calendar, `eventCount`, signed-up MPAN, joined events, and optional `tokenBalance`        | Required              |
+| `POST https://api.oegb-kraken.energy/v1/graphql/`                                 | Kraken JWT                    | Account number, billing name, property meter points, directions, serials, and Home Mini `deviceId`        | Optional (falls back) |
+| `GET https://api.oegb-kraken.energy/v1/accounts/{account}/`                       | Kraken JWT (`JWT <token>`)    | Fallback property and electricity meter point lookup when GraphQL `properties` is unavailable             | Fallback only         |
+| `GET https://api.oegb-kraken.energy/v1/electricity-meter-points/.../consumption/` | Kraken JWT (`JWT <token>`)    | Half-hourly import (and optional linked export) kWh readings                                              | Import yes; export no |
+| `GET https://www.gov.uk/bank-holidays.json`                                       | None                          | UK bank holiday dates by region (cached in memory for 1 hour)                                             | Optional (baselines)  |
+| `POST https://api.oegb-kraken.energy/v1/graphql/`                                 | Kraken JWT                    | Home Mini daily half-hourly Wh telemetry (and `deviceId` lookup when unpreloaded)                         | Optional              |
+| `POST https://api.backend.octopus.energy/v1/graphql/`                             | Kraken JWT (shared cache)     | Standalone Happy Hours `tokenBalance` helper (used only when custom loaders bypass `loadAccountSnapshot`) | Optional              |
 
 ## Request safety, pagination, and cancellation
 
@@ -50,10 +50,12 @@ Defined in [transport.ts](../src/api/transport.ts), [krakenAuth.ts](../src/api/k
   sessions are in range). Changing date ranges in-session reuses the cached account snapshot and
   already-covered reading intervals, requesting only uncovered spans.
 - **Local IndexedDB cache (ADR-004):** [localCache.ts](../src/api/localCache.ts) stores account
-  snapshots and fetched readings in IndexedDB keyed by a SHA-256 digest of the account number
-  (never storing API keys or tokens). Returning sessions render immediately from cache while a
-  background incremental sync refreshes the snapshot and fetches only uncovered intervals plus
-  missing/recent standard reading gaps. Forgetting or switching accounts wipes the cache.
+  snapshots and fetched readings in IndexedDB keyed by a SHA-256 digest of the account number and
+  API key (never storing raw API keys or tokens). Returning sessions render immediately from cache
+  while a background incremental sync refreshes the snapshot, re-checks candidate serials on
+  multi-serial meter points, and fetches only uncovered intervals plus missing/recent standard
+  reading gaps. Settled coverage spans are capped before future half-hours and unsettled recent DCC
+  tails. Forgetting or switching accounts wipes the cache.
 - **Sanitised errors:** Upstream HTTP bodies and GraphQL `errors` arrays are never echoed to the UI
   or logs so credentials and personal data cannot leak. HTTP `401`/`403`, `429`, and network/CORS
   failures map to fixed user-facing messages.

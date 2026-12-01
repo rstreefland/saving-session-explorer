@@ -167,11 +167,6 @@ export async function connectedAccount({
       throw new Error('Unexpected browser fixture session request');
     }
     const operation = operationName(route);
-    if (operation === 'HappyHourTokens') {
-      return route.fulfill({
-        json: { data: { savingSessions: { account: { tokenBalance: 3 } } } },
-      });
-    }
     if (operation !== 'Sessions') throw new Error('Unexpected browser fixture session operation');
     return route.fulfill({
       json: {

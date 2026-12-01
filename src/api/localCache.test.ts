@@ -1,98 +1,7 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { clearAccountCache, readAccountCache, writeAccountCache } from './localCache';
 import type { AccountSnapshot, ExportMeterCache, MeterReadingCache } from './client';
-
-function createMemoryIndexedDb() {
-  const stores = new Map<string, Map<string, unknown>>();
-  let failDelete = false;
-
-  const factory = {
-    open(name: string) {
-      const request = {
-        result: null as unknown,
-        error: null as DOMException | null,
-        onupgradeneeded: null as (() => void) | null,
-        onsuccess: null as (() => void) | null,
-        onerror: null as (() => void) | null,
-      };
-
-      queueMicrotask(() => {
-        const db = {
-          objectStoreNames: {
-            contains: (storeName: string) => stores.has(`${name}:${storeName}`),
-          },
-          createObjectStore: (storeName: string) => {
-            stores.set(`${name}:${storeName}`, new Map());
-          },
-          transaction: (storeName: string) => {
-            const tx = {
-              oncomplete: null as (() => void) | null,
-              onerror: null as (() => void) | null,
-              onabort: null as (() => void) | null,
-              objectStore: () => ({
-                get: (key: string) => {
-                  const getReq = {
-                    result: undefined as unknown,
-                    error: null as DOMException | null,
-                    onsuccess: null as (() => void) | null,
-                    onerror: null as (() => void) | null,
-                  };
-                  queueMicrotask(() => {
-                    getReq.result = stores.get(`${name}:${storeName}`)?.get(key);
-                    getReq.onsuccess?.();
-                  });
-                  return getReq;
-                },
-                put: (value: unknown, key: string) => {
-                  queueMicrotask(() => {
-                    stores.get(`${name}:${storeName}`)?.set(key, structuredClone(value));
-                    tx.oncomplete?.();
-                  });
-                },
-              }),
-            };
-            return tx;
-          },
-          close: () => {},
-        };
-
-        request.result = db;
-        if (!stores.has(`${name}:accounts`)) {
-          request.onupgradeneeded?.();
-        }
-        request.onsuccess?.();
-      });
-
-      return request;
-    },
-    deleteDatabase(name: string) {
-      const request = {
-        onsuccess: null as (() => void) | null,
-        onerror: null as (() => void) | null,
-        onblocked: null as (() => void) | null,
-      };
-      queueMicrotask(() => {
-        if (failDelete) {
-          request.onerror?.();
-          return;
-        }
-        for (const key of [...stores.keys()]) {
-          if (key.startsWith(`${name}:`)) stores.delete(key);
-        }
-        request.onsuccess?.();
-      });
-      return request;
-    },
-  };
-
-  return {
-    factory,
-    stores,
-    setFailDelete: (value: boolean) => {
-      failDelete = value;
-    },
-  };
-}
+import { createMemoryIndexedDb } from '../test/memoryIndexedDb';
 
 const snapshotFixture: AccountSnapshot = {
   mpan: '123',
@@ -108,7 +17,7 @@ const snapshotFixture: AccountSnapshot = {
   importPoint: { mpan: '123', is_export: false, meters: [{ serial_number: 'ABC' }] },
   exportPoints: [],
   homeMiniAgreements: { status: 'ready', agreements: [] },
-  happyHourTokens: 3,
+  happyHourTokens: null,
   fetchedAt: '2026-11-30T11:00:00Z',
 };
 
@@ -128,6 +37,7 @@ const exportMeterFixture: ExportMeterCache = { status: 'none' };
 
 afterEach(() => {
   vi.unstubAllGlobals();
+  vi.restoreAllMocks();
 });
 
 describe('localCache', () => {
@@ -150,7 +60,7 @@ describe('localCache', () => {
     await expect(clearAccountCache()).resolves.toBeUndefined();
   });
 
-  it('persists entries keyed by credential digest, isolates credentials, validates schema, and wipes on clear', async () => {
+  it('persists entries including null happyHourTokens, isolates credentials, validates schemas, and wipes on clear', async () => {
     const idb = createMemoryIndexedDb();
     vi.stubGlobal('indexedDB', idb.factory);
 
@@ -162,7 +72,17 @@ describe('localCache', () => {
         snapshot: snapshotFixture,
         importMeter: importMeterFixture,
         exportMeter: exportMeterFixture,
-        homeMini: null,
+        homeMini: {
+          serial: 'ABC',
+          readings: [
+            {
+              interval_start: '2026-11-29T00:00:00Z',
+              interval_end: '2026-11-29T00:30:00Z',
+              consumption: '0.1',
+              source: 'home-mini',
+            },
+          ],
+        },
       },
     });
 
@@ -176,7 +96,9 @@ describe('localCache', () => {
     const loaded = await readAccountCache({ account: 'a-123', key: 'secret-key' });
     expect(loaded).not.toBeNull();
     expect(loaded?.snapshot.accountNumber).toBe('A-123');
+    expect(loaded?.snapshot.happyHourTokens).toBeNull();
     expect(loaded?.importMeter.readings).toEqual(importMeterFixture.readings);
+    expect(loaded?.homeMini?.readings).toHaveLength(1);
 
     expect(await readAccountCache({ account: 'A-123', key: 'wrong-key' })).toBeNull();
     expect(await readAccountCache({ account: 'A-OTHER', key: 'secret-key' })).toBeNull();
@@ -186,10 +108,45 @@ describe('localCache', () => {
       ?.set(storedKeys[0], { version: 999, broken: true });
     expect(await readAccountCache({ account: 'A-123', key: 'secret-key' })).toBeNull();
 
-    await clearAccountCache();
+    const [clearOne, clearTwo] = [clearAccountCache(), clearAccountCache()];
+    await Promise.all([clearOne, clearTwo]);
+    expect(idb.getDeleteCalls()).toBe(1);
     expect(idb.stores.size).toBe(0);
+    expect(idb.getOpenHandles()).toBe(0);
 
     idb.setFailDelete(true);
     await expect(clearAccountCache()).rejects.toThrow('cached readings could not be removed');
+  });
+
+  it('prevents an in-flight writeAccountCache from recreating the cache after clearAccountCache', async () => {
+    const idb = createMemoryIndexedDb();
+    vi.stubGlobal('indexedDB', idb.factory);
+
+    let releaseDigest: (buf: ArrayBuffer) => void = () => {};
+    vi.spyOn(globalThis.crypto.subtle, 'digest').mockImplementationOnce(
+      () =>
+        new Promise<ArrayBuffer>((resolve) => {
+          releaseDigest = resolve;
+        }),
+    );
+
+    const pendingWrite = writeAccountCache({
+      account: 'A-123',
+      key: 'secret-key',
+      entry: {
+        cachedAt: '2026-11-30T11:00:00Z',
+        snapshot: snapshotFixture,
+        importMeter: importMeterFixture,
+        exportMeter: exportMeterFixture,
+        homeMini: null,
+      },
+    });
+
+    await clearAccountCache();
+    releaseDigest(new Uint8Array([1, 2, 3, 4]).buffer);
+    await pendingWrite;
+
+    expect(idb.stores.size).toBe(0);
+    expect(await readAccountCache({ account: 'A-123', key: 'secret-key' })).toBeNull();
   });
 });
