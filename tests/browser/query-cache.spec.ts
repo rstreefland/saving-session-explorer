@@ -45,6 +45,24 @@ test('restores cached results across reloads, refreshes cleanly, and isolates cr
   await page.getByRole('button', { name: 'Forget account' }).click();
   await expect.element(page.getByRole('heading', { name: 'No account loaded' })).toBeVisible();
   await expect.poll(async () => await get(QUERY_CACHE_KEY)).toBeUndefined();
+
+  await page.getByLabelText('Octopus API key').fill('synthetic-test-key');
+  await page.getByLabelText('Account number').fill('A-TEST');
+  await page.getByRole('button', { name: 'Connect & compare' }).click();
+  await expect.element(page.getByRole('heading', { name: 'Connected to Octopus' })).toBeVisible();
+  await expect
+    .element(page.getByRole('table', { name: 'Power down session history' }))
+    .toBeVisible();
+  await expect.poll(async () => String((await get(QUERY_CACHE_KEY)) ?? '')).toContain('"sessions"');
+
+  cleanup();
+  await commands.resetRoutes();
+
+  await openApp();
+  await expect.element(page.getByRole('heading', { name: 'Connected to Octopus' })).toBeVisible();
+  await expect
+    .element(page.getByRole('table', { name: 'Power down session history' }))
+    .toBeVisible();
 });
 
 test('discards persisted cache on reload when credentials change', async () => {

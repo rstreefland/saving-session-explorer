@@ -37,9 +37,8 @@ interface AppProps {
 }
 
 interface SessionLensProps extends AppProps {
+  initialCredentials: CacheCredentials | null;
   queryCache?: CredentialQueryPersister;
-  getCredentials?: () => CacheCredentials | null;
-  setCredentials?: (credentials: CacheCredentials | null) => void;
 }
 
 function readSavedCredentials(): CacheCredentials | null {
@@ -51,17 +50,9 @@ function readSavedCredentials(): CacheCredentials | null {
 
 export default function App(props: AppProps = {}) {
   const [client] = useState(createQueryClient);
-  const credentialsRef = useRef<CacheCredentials | null | undefined>(undefined);
-  if (credentialsRef.current === undefined) {
-    credentialsRef.current = readSavedCredentials();
-  }
-
+  const [initialCredentials] = useState(readSavedCredentials);
   const [queryCache] = useState<CredentialQueryPersister | null>(() =>
-    props.load
-      ? null
-      : createQueryPersister({
-          getCredentials: () => credentialsRef.current ?? null,
-        }),
+    props.load ? null : createQueryPersister({ initialCredentials }),
   );
 
   useEffect(() => {
@@ -75,7 +66,7 @@ export default function App(props: AppProps = {}) {
   if (!queryCache) {
     return (
       <QueryClientProvider client={client}>
-        <SessionLens {...props} />
+        <SessionLens {...props} initialCredentials={initialCredentials} />
       </QueryClientProvider>
     );
   }
@@ -90,19 +81,12 @@ export default function App(props: AppProps = {}) {
         dehydrateOptions: { shouldDehydrateQuery: shouldPersistQuery },
       }}
     >
-      <SessionLens
-        {...props}
-        queryCache={queryCache}
-        getCredentials={() => credentialsRef.current ?? null}
-        setCredentials={(credentials) => {
-          credentialsRef.current = credentials;
-        }}
-      />
+      <SessionLens {...props} initialCredentials={initialCredentials} queryCache={queryCache} />
     </PersistQueryClientProvider>
   );
 }
 
-function SessionLens({ load, queryCache, getCredentials, setCredentials }: SessionLensProps) {
+function SessionLens({ load, initialCredentials, queryCache }: SessionLensProps) {
   const [themePreference, setThemePreference] = useState(readThemePreference);
   const [systemDark, setSystemDark] = useState(
     () => window.matchMedia?.('(prefers-color-scheme: dark)').matches ?? false,
@@ -133,10 +117,9 @@ function SessionLens({ load, queryCache, getCredentials, setCredentials }: Sessi
   const [type, setType] = useState<SessionType>('TURN_DOWN');
   const actionEpoch = useRef(0);
 
-  const remote = useSessionData(load, () => {
-    const saved = readSavedCredentials();
-    return saved ? { ...saved, region: 'auto', ...range } : null;
-  });
+  const remote = useSessionData(load, () =>
+    initialCredentials ? { ...initialCredentials, region: 'auto', ...range } : null,
+  );
 
   const data = demo ?? remote.data;
   const { from, to } = range;
@@ -186,19 +169,15 @@ function SessionLens({ load, queryCache, getCredentials, setCredentials }: Sessi
   function reset(forget = false) {
     actionEpoch.current = decimal(actionEpoch.current).plus(1).toNumber();
     const epoch = actionEpoch.current;
-
-    if (forget) {
-      queryCache?.invalidate();
-      setCredentials?.(null);
-    }
+    const clearPromise = forget ? queryCache?.clear() : undefined;
 
     remote.reset(forget);
     setDemo(null);
     setValidationError('');
     setCacheError('');
 
-    if (forget && queryCache) {
-      void queryCache.clear().catch((clearError: unknown) => {
+    if (clearPromise) {
+      void clearPromise.catch((clearError: unknown) => {
         if (actionEpoch.current === epoch && clearError instanceof Error) {
           setCacheError(clearError.message);
         }
@@ -234,13 +213,7 @@ function SessionLens({ load, queryCache, getCredentials, setCredentials }: Sessi
       return;
     }
 
-    const previous = getCredentials?.() ?? null;
-    if (previous && (previous.account !== account || previous.key !== key)) {
-      queryCache?.invalidate();
-      void queryCache?.persister.removeClient();
-    }
-
-    setCredentials?.({ account, key });
+    queryCache?.setCredentials({ account, key });
     setRange(nextRange);
     remote.connect({ key, account, region: 'auto', ...nextRange });
   }
