@@ -968,6 +968,11 @@ th {
   min-width: 0;
 }
 
+.date-dialog input[type='date'] {
+  box-sizing: border-box;
+  max-width: 100%;
+}
+
 .date-dialog form > p {
   grid-column: 1/-1;
   font-size: 14px;
@@ -1154,7 +1159,13 @@ th {
   }
 
   .date-dialog form {
-    grid-template-columns: minmax(0, 1fr);
+    display: flex;
+    flex-direction: column;
+  }
+
+  .date-dialog form label,
+  .dialog-actions {
+    width: 100%;
   }
 }
 
