@@ -15,8 +15,8 @@ Open [saving-session-explorer.streefland.co.uk](https://saving-session-explorer.
 and choose **Try demo**, or connect with your Octopus API key and account number.
 
 - **Requires:** a smart meter sharing half-hourly electricity readings.
-- **Privacy:** runs entirely in your browser. Credentials stay in browser storage (**Forget
-  account** removes them); readings and results stay in memory.
+- **Privacy:** runs entirely in your browser. Credentials and cached readings stay in browser
+  storage (**Forget account** removes both).
 
 ## Run locally
 

@@ -23,7 +23,8 @@ All network requests run directly from the browser and are restricted by the pro
 ## Request safety, pagination, and cancellation
 
 Defined in [transport.ts](../src/api/transport.ts), [krakenAuth.ts](../src/api/krakenAuth.ts),
-[localCache.ts](../src/api/localCache.ts), and [client.ts](../src/api/client.ts):
+[readingSpans.ts](../src/api/readingSpans.ts), [localCache.ts](../src/api/localCache.ts), and
+[client.ts](../src/api/client.ts):
 
 - **Shared in-memory Kraken JWT:** [krakenAuth.ts](../src/api/krakenAuth.ts) deduplicates
   concurrent `obtainKrakenToken` calls within the active account scope using a waiter `Set` (so
@@ -69,16 +70,18 @@ Defined in `selectMeter`, `resolveMeterReadings`, and `loadAccountSnapshot` in
 
 - Locates the property containing the signed-up import MPAN (`!is_export` / `direction === 'IMPORT'`)
   and checks for export meter points (`is_export` / `direction === 'EXPORT'`) on that same property.
-- When a meter point lists multiple serials, unique serials are sorted lexicographically and their
-  required reading windows are fetched in parallel (skipping HTTP `404` on inactive serials, while
-  other errors fail discovery). When the window extends to or past the current time and at least
-  one serial returns valid, aligned, non-negative half-hour readings, the serial with the latest
-  valid `interval_end` is selected directly from those fetched readings without an extra probe
-  round-trip. For historical ranges ending in the past or empty in-window results, `selectMeter`
-  probes with `page_size=100`, `order_by=-period` (up to 10 pages per serial) and reuses any
-  already-fetched readings for the winning serial.
-- Readings from different serials are never combined, and candidate serials are re-evaluated on
-  manual refresh.
+- When a meter point lists multiple serials, unique serials are sorted lexicographically:
+  - When the requested window extends to or past the current time, each candidate serial's required
+    window is fetched in parallel (skipping HTTP `404` on inactive serials, while other errors fail
+    discovery). If at least one serial returns valid, aligned, non-negative half-hour readings, the
+    serial with the latest valid `interval_end` is selected directly from those fetched readings
+    without an extra probe round-trip; only if none has in-window readings does it fall back to
+    `selectMeter`.
+  - For historical ranges ending in the past, `selectMeter` probes first (`page_size=100`,
+    `order_by=-period`, up to 10 pages per serial) and fetches history only for the winning serial.
+- Readings from different serials are never combined. Candidate serials are re-evaluated on manual
+  refresh, and incremental reloads re-probe inactive candidate serials in parallel on multi-serial
+  meter points.
 - **Linked export:** zero export meter points means no export meter (`exports: null`); one export
   meter point runs meter resolution and reading fetch; multiple export meter points fail as
   ambiguous (blocking baselines without failing Happy Hours).
