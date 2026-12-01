@@ -39,22 +39,32 @@ interface CachedBankHolidays {
 
 interface LoadedAccount {
   snapshot: AccountSnapshot;
-  revision: number;
+  revision: string;
 }
 
 interface LoadedBase {
   dataset: Dataset;
   homeMiniJob: HomeMiniJob | null;
-  revision: number;
+  revision: string;
 }
 
 const HOLIDAYS_TTL_HOURS = 1;
 const ACCOUNT_STALE_MS = 300_000;
 
+let fallbackRevisionCounter = 0;
+
+function createRevisionId(): string {
+  const randomUuid = globalThis.crypto?.randomUUID?.();
+  if (randomUuid) return randomUuid;
+
+  fallbackRevisionCounter = decimal(fallbackRevisionCounter).plus(1).toNumber();
+  return `${Temporal.Now.instant().epochMilliseconds}-${fallbackRevisionCounter}`;
+}
+
 const accountKey = (request: Request | null) =>
   request ? ['account', request.scope, request.options.region] : ['account', 'idle'];
 
-const rangeKey = (request: Request | null, accountRevision: number | 'custom') =>
+const rangeKey = (request: Request | null, accountRevision: string) =>
   request
     ? [
         'sessions',
@@ -90,7 +100,6 @@ export function useSessionData(
   }
 
   const nextScope = useRef(request ? 1 : 0);
-  const nextRevision = useRef(0);
   const activeScope = useRef<number | null>(request ? request.scope : null);
 
   useEffect(
@@ -107,9 +116,7 @@ export function useSessionData(
     queryFn:
       !load && request
         ? async ({ signal }) => {
-            const revision = (nextRevision.current = decimal(nextRevision.current)
-              .plus(1)
-              .toNumber());
+            const revision = createRevisionId();
             const requestScope = request.scope;
             const tokenProvider =
               identity.current?.scope === requestScope ? identity.current.tokenProvider : undefined;
@@ -148,16 +155,26 @@ export function useSessionData(
   });
 
   const loadedAccount = !load && request ? (accountQuery.data ?? null) : null;
-  const rangeAccountRevision = load ? 'custom' : (loadedAccount?.revision ?? 0);
+  const rangeAccountRevision = load ? 'custom' : (loadedAccount?.revision ?? 'pending');
 
   const query = useQuery<LoadedBase>({
     queryKey: rangeKey(request, rangeAccountRevision),
-    enabled: request !== null && (Boolean(load) || loadedAccount !== null),
+    enabled:
+      request !== null && (Boolean(load) || (loadedAccount !== null && !accountQuery.isFetching)),
+    placeholderData: (previousData, previousQuery) => {
+      if (!request || !previousQuery) return undefined;
+      const previousKey = previousQuery.queryKey;
+      return previousKey[0] === 'sessions' &&
+        previousKey[1] === request.scope &&
+        previousKey[2] === request.options.region &&
+        previousKey[3] === request.options.from &&
+        previousKey[4] === request.options.to
+        ? previousData
+        : undefined;
+    },
     queryFn: request
       ? async ({ signal }) => {
-          const revision = (nextRevision.current = decimal(nextRevision.current)
-            .plus(1)
-            .toNumber());
+          const revision = createRevisionId();
 
           if (load) {
             const dataset = await load(request.options, signal);
@@ -184,10 +201,26 @@ export function useSessionData(
       : skipToken,
   });
 
-  const base = request ? (query.data ?? null) : null;
+  const fallbackBase =
+    !load && request && !query.data && query.isError
+      ? (client
+          .getQueriesData<LoadedBase>({
+            queryKey: [
+              'sessions',
+              request.scope,
+              request.options.region,
+              request.options.from,
+              request.options.to,
+            ],
+          })
+          .find(([, cached]) => cached !== undefined)?.[1] ?? null)
+      : null;
+
+  const base = request ? (query.data ?? fallbackBase) : null;
   const loadingBase = request !== null && (accountQuery.isFetching || query.isFetching);
   const baseError = request ? (accountQuery.error ?? query.error ?? null) : null;
-  const homeMiniJob = base && !loadingBase && !baseError ? base.homeMiniJob : null;
+  const homeMiniJob =
+    base && !query.isPlaceholderData && !loadingBase && !baseError ? base.homeMiniJob : null;
 
   const homeMini = useQuery({
     queryKey:
@@ -198,6 +231,7 @@ export function useSessionData(
             request.options.region,
             request.options.from,
             request.options.to,
+            rangeAccountRevision,
             base.revision,
           ]
         : ['home-mini', 'idle'],
@@ -296,7 +330,7 @@ export function useSessionData(
         ) {
           void query.refetch();
         }
-      } else {
+      } else if (next.options.region === request.options.region) {
         void accountQuery.refetch();
       }
       return;

@@ -316,14 +316,12 @@ export async function fetchHomeMiniTelemetry({
   // Daily requests work where larger telemetry ranges can fail. Run bounded batches
   // and stop scheduling further batches on failure (including rate limiting),
   // preserving any successful days and standard data.
-  for (
-    let index = 0;
-    index < windows.length;
-    index = decimal(index).plus(HOME_MINI_CONCURRENCY).toNumber()
-  ) {
+  let index = 0;
+  while (index < windows.length) {
     signal.throwIfAborted();
-    const batchEnd = decimal(index).plus(HOME_MINI_CONCURRENCY).toNumber();
-    const batch = windows.slice(index, batchEnd);
+    const nextIndex = decimal(index).plus(HOME_MINI_CONCURRENCY).toNumber();
+    const batch = windows.slice(index, nextIndex);
+    index = nextIndex;
 
     const settled = await Promise.allSettled(
       batch.map(async ([from, to]) => {

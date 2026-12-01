@@ -96,30 +96,23 @@ export async function fetchBankHolidays(signal: AbortSignal): Promise<BankHolida
   return holidaysSchema.parse(await json('https://www.gov.uk/bank-holidays.json', {}, signal));
 }
 
-export const SESSION_QUERY = `query Sessions($account: String!) {
+function buildSessionQuery(includeTokenBalance: boolean): string {
+  const tokenField = includeTokenBalance ? '\n      tokenBalance' : '';
+  return `query Sessions($account: String!) {
   savingSessions {
     events { id startAt endAt rewardPerKwhInOctoPoints }
     eventCount
-    account(accountNumber: $account) {
-      tokenBalance
+    account(accountNumber: $account) {${tokenField}
       signedUpMeterPoint { mpan gspGroupId }
       joinedEvents { eventId startAt endAt eventType resultsStatus resultsSetAt
         energyDeltaKwh baselineConsumptionDeltaKwh consumptionDeltaKwh rewardGivenInOctoPoints rewardGivenInPence energyUsedInKwh }
     }
   }
 }`;
+}
 
-const SESSION_QUERY_WITHOUT_TOKENS = `query Sessions($account: String!) {
-  savingSessions {
-    events { id startAt endAt rewardPerKwhInOctoPoints }
-    eventCount
-    account(accountNumber: $account) {
-      signedUpMeterPoint { mpan gspGroupId }
-      joinedEvents { eventId startAt endAt eventType resultsStatus resultsSetAt
-        energyDeltaKwh baselineConsumptionDeltaKwh consumptionDeltaKwh rewardGivenInOctoPoints rewardGivenInPence energyUsedInKwh }
-    }
-  }
-}`;
+export const SESSION_QUERY = buildSessionQuery(true);
+const SESSION_QUERY_WITHOUT_TOKENS = buildSessionQuery(false);
 
 export const ACCOUNT_CONTEXT_QUERY = `query AccountContext($account: String!) {
   account(accountNumber: $account) {
@@ -149,18 +142,23 @@ const profileFieldsSchema = z.object({
 
 const graphqlPropertiesSchema = z.array(
   z.object({
-    electricityMeterPoints: z.array(
-      z.object({
-        mpan: z.string(),
-        direction: z.enum(['IMPORT', 'EXPORT']),
-        meters: z.array(
-          z.object({
-            serialNumber: z.string(),
-            smartImportElectricityMeter: z.object({ deviceId: z.string() }).nullable().optional(),
-          }),
-        ),
-      }),
-    ),
+    electricityMeterPoints: z
+      .array(
+        z.object({
+          mpan: z.string(),
+          direction: z.enum(['IMPORT', 'EXPORT']),
+          meters: z.array(
+            z.object({
+              serialNumber: z.string(),
+              smartImportElectricityMeter: z
+                .object({ deviceId: z.string().nullable().optional() })
+                .nullable()
+                .optional(),
+            }),
+          ),
+        }),
+      )
+      .nullable(),
   }),
 );
 
@@ -226,35 +224,39 @@ function createStageController(parentSignal: AbortSignal) {
   };
 }
 
-function runWithActiveToken<T>({
+function withToken<T>({
   key,
   tokenProvider,
-  initialToken,
+  token,
   signal,
   run,
 }: {
   key: string;
   tokenProvider?: KrakenTokenProvider;
-  initialToken?: string;
+  token?: string;
   signal: AbortSignal;
   run: (token: string, fromCache: boolean) => Promise<T>;
 }): Promise<T> {
-  if (tokenProvider) {
-    return withKrakenToken({
-      key,
-      tokenProvider,
-      signal,
-      run: (token, lease) => run(token, lease.fromCache),
-    });
-  }
-
-  if (initialToken) return run(initialToken, false);
-
+  if (!tokenProvider && token) return run(token, false);
   return withKrakenToken({
     key,
+    tokenProvider,
     signal,
-    run: (token, lease) => run(token, lease.fromCache),
+    run: (resolvedToken, lease) => run(resolvedToken, lease.fromCache),
   });
+}
+
+function isIgnoredNotFound(error: unknown, signal: AbortSignal): boolean {
+  return !signal.aborted && error instanceof HttpError && error.status === 404;
+}
+
+function requireSerials(point: MeterPoint): string[] {
+  const serials = uniqueSortedSerials(point);
+
+  if (serials.length === 0)
+    throw new Error('Octopus returned no electricity meter for the registered meter point.');
+
+  return serials;
 }
 
 export async function fetchAccount(
@@ -361,25 +363,22 @@ function pickLatestSerial<T extends { serial: string; latest: number | null }>(
   );
 }
 
-/** Compare actual half-hour readings, rather than account API ordering or installation dates. */
-export async function selectMeter(
-  key: string,
-  point: MeterPoint,
-  signal: AbortSignal,
-  token?: string,
-): Promise<string> {
-  signal.throwIfAborted();
-
-  const serials = uniqueSortedSerials(point);
-
-  if (serials.length === 0)
-    throw new Error('Octopus returned no electricity meter for the registered meter point.');
-
-  if (serials.length === 1) return serials[0];
-
+async function probeSerials({
+  key,
+  mpan,
+  serials,
+  signal,
+  token,
+}: {
+  key: string;
+  mpan: string;
+  serials: string[];
+  signal: AbortSignal;
+  token?: string;
+}): Promise<string> {
   const candidates = await Promise.all(
     serials.map(async (serial) => {
-      const url = consumptionUrl(point.mpan, serial, { page_size: '100', order_by: '-period' });
+      const url = consumptionUrl(mpan, serial, { page_size: '100', order_by: '-period' });
 
       try {
         for await (const page of readingPages(key, url, signal, 10, token)) {
@@ -387,7 +386,7 @@ export async function selectMeter(
           if (latest !== null) return { serial, latest };
         }
       } catch (error) {
-        if (signal.aborted || !(error instanceof HttpError) || error.status !== 404) throw error;
+        if (!isIgnoredNotFound(error, signal)) throw error;
       }
 
       return { serial, latest: null };
@@ -404,6 +403,21 @@ export async function selectMeter(
     );
 
   return selected.serial;
+}
+
+/** Compare actual half-hour readings, rather than account API ordering or installation dates. */
+export async function selectMeter(
+  key: string,
+  point: MeterPoint,
+  signal: AbortSignal,
+  token?: string,
+): Promise<string> {
+  signal.throwIfAborted();
+
+  const serials = requireSerials(point);
+  if (serials.length === 1) return serials[0];
+
+  return probeSerials({ key, mpan: point.mpan, serials, signal, token });
 }
 
 async function resolveMeterReadings({
@@ -425,10 +439,7 @@ async function resolveMeterReadings({
 }): Promise<{ serial: string; readings: Reading[] }> {
   signal.throwIfAborted();
 
-  const serials = uniqueSortedSerials(point);
-
-  if (serials.length === 0)
-    throw new Error('Octopus returned no electricity meter for the registered meter point.');
+  const serials = requireSerials(point);
 
   if (serials.length === 1) {
     const readings = await fetchReadings(key, point.mpan, serials[0], from, to, signal, token);
@@ -438,20 +449,27 @@ async function resolveMeterReadings({
   // Historical ranges ending in the past cannot identify the globally newest meter
   // from in-window data alone, so probe first and fetch history only for the winner.
   if (milliseconds(to) < now) {
-    const serial = await selectMeter(key, point, signal, token);
+    const serial = await probeSerials({ key, mpan: point.mpan, serials, signal, token });
     const readings = await fetchReadings(key, point.mpan, serial, from, to, signal, token);
     return { serial, readings };
   }
 
   const fetched = await Promise.all(
     serials.map(
-      async (serial): Promise<{ serial: string; readings: Reading[]; latest: number | null }> => {
+      async (
+        serial,
+      ): Promise<{
+        serial: string;
+        readings: Reading[];
+        latest: number | null;
+        notFound: boolean;
+      }> => {
         try {
           const readings = await fetchReadings(key, point.mpan, serial, from, to, signal, token);
-          return { serial, readings, latest: latestValidReadingEnd(readings) };
+          return { serial, readings, latest: latestValidReadingEnd(readings), notFound: false };
         } catch (error) {
-          if (signal.aborted || !(error instanceof HttpError) || error.status !== 404) throw error;
-          return { serial, readings: [], latest: null };
+          if (!isIgnoredNotFound(error, signal)) throw error;
+          return { serial, readings: [], latest: null, notFound: true };
         }
       },
     ),
@@ -462,8 +480,15 @@ async function resolveMeterReadings({
   const selected = pickLatestSerial(fetched);
   if (selected) return { serial: selected.serial, readings: selected.readings };
 
-  const serial = await selectMeter(key, point, signal, token);
-  const matched = fetched.find((item) => item.serial === serial);
+  const remaining = fetched.filter((item) => !item.notFound);
+  const serial = await probeSerials({
+    key,
+    mpan: point.mpan,
+    serials: remaining.map((item) => item.serial),
+    signal,
+    token,
+  });
+  const matched = remaining.find((item) => item.serial === serial);
   return { serial, readings: matched ? matched.readings : [] };
 }
 
@@ -502,6 +527,10 @@ async function fetchSessionsEnvelope({
     token,
   });
 
+  if (fromCache && envelope.errors.length > 0 && hasGraphqlAuthError(envelope.errors)) {
+    throw new KrakenAuthError();
+  }
+
   const nonTokenErrors = envelope.errors.filter((entry) => !isTokenBalanceError(entry));
 
   if (nonTokenErrors.length > 0) {
@@ -509,15 +538,9 @@ async function fetchSessionsEnvelope({
     throw new Error(GRAPHQL_ERROR_MESSAGE);
   }
 
-  if (envelope.errors.length > 0 && fromCache && hasGraphqlAuthError(envelope.errors)) {
-    throw new KrakenAuthError();
-  }
-
-  if (!envelope.data) throw new Error(GRAPHQL_ERROR_MESSAGE);
-
   if (envelope.errors.length > 0) {
     const check = sessionsAccountNullCheckSchema.safeParse(envelope.data);
-    if (check.success && check.data.savingSessions.account === null) {
+    if (!envelope.data || !check.success || check.data.savingSessions.account === null) {
       const retry = await graphqlEnvelope({
         url: GRAPHQL,
         query: SESSION_QUERY_WITHOUT_TOKENS,
@@ -534,6 +557,8 @@ async function fetchSessionsEnvelope({
       return { data: retry.data, tokenBalanceError: true };
     }
   }
+
+  if (!envelope.data) throw new Error(GRAPHQL_ERROR_MESSAGE);
 
   return { data: envelope.data, tokenBalanceError: envelope.errors.length > 0 };
 }
@@ -567,7 +592,7 @@ async function fetchAccountContext({
     let hasTopLevelError = false;
     let hasProfileError = false;
     let hasPropertiesError = false;
-    let hasHomeMiniError = false;
+    const homeMiniErrorPaths: (string | number)[][] = [];
 
     for (const entry of envelope.errors) {
       const parsed = errorPathSchema.safeParse(entry);
@@ -578,7 +603,7 @@ async function fetchAccountContext({
       } else if (path[1] === 'number' || path[1] === 'billingName') {
         hasProfileError = true;
       } else if (path[1] === 'properties') {
-        if (path.includes('smartImportElectricityMeter')) hasHomeMiniError = true;
+        if (path.includes('smartImportElectricityMeter')) homeMiniErrorPaths.push(path);
         else hasPropertiesError = true;
       } else {
         hasTopLevelError = true;
@@ -614,7 +639,7 @@ async function fetchAccountContext({
       if (parsedProperties.success) {
         accountDetails = {
           properties: parsedProperties.data.map((property) => ({
-            electricity_meter_points: property.electricityMeterPoints.map((mp) => ({
+            electricity_meter_points: (property.electricityMeterPoints ?? []).map((mp) => ({
               mpan: mp.mpan,
               is_export: mp.direction === 'EXPORT',
               meters: mp.meters.map((meter) => ({ serial_number: meter.serialNumber })),
@@ -622,16 +647,27 @@ async function fetchAccountContext({
           })),
         };
 
-        if (!hasHomeMiniError) {
+        const hasImportHomeMiniError = homeMiniErrorPaths.some((path) => {
+          const propIndex = path[2];
+          const mpIndex = path[4];
+          if (typeof propIndex !== 'number' || typeof mpIndex !== 'number') return true;
+          const mp = parsedProperties.data[propIndex]?.electricityMeterPoints?.[mpIndex];
+          return mp ? mp.direction !== 'EXPORT' : true;
+        });
+
+        if (!hasImportHomeMiniError) {
           const agreements: ElectricityAgreement[] = parsedProperties.data.flatMap((property) =>
-            property.electricityMeterPoints
+            (property.electricityMeterPoints ?? [])
               .filter((mp) => mp.direction === 'IMPORT')
               .map((mp) => ({
                 meterPoint: {
                   mpan: mp.mpan,
                   meters: mp.meters.map((meter) => ({
                     serialNumber: meter.serialNumber,
-                    smartImportElectricityMeter: meter.smartImportElectricityMeter ?? null,
+                    smartImportElectricityMeter:
+                      typeof meter.smartImportElectricityMeter?.deviceId === 'string'
+                        ? { deviceId: meter.smartImportElectricityMeter.deviceId }
+                        : null,
                   })),
                 },
               })),
@@ -785,10 +821,10 @@ export async function loadAccountSnapshot({
 
   let points = findMeterPoints(accountContext.accountDetails, mpan);
   if (!points) {
-    const restAccount = await runWithActiveToken({
+    const restAccount = await withToken({
       key,
       tokenProvider,
-      initialToken: token,
+      token,
       signal,
       run: (resolvedToken) => {
         token = resolvedToken;
@@ -924,7 +960,7 @@ export async function loadRangeDataset({
   to,
   signal,
   tokenProvider,
-  initialToken,
+  token,
   now = Temporal.Now.instant().epochMilliseconds,
 }: {
   key: string;
@@ -933,19 +969,19 @@ export async function loadRangeDataset({
   to: string;
   signal: AbortSignal;
   tokenProvider?: KrakenTokenProvider;
-  initialToken?: string;
+  token?: string;
   now?: number;
-}): Promise<BaseDatasetResult & { token: string }> {
+}): Promise<BaseDatasetResult> {
   const { historyStart, end, sessions, priorityDays } = requiredHistoryWindow({
     snapshot,
     from,
     to,
   });
 
-  const result = await runWithActiveToken({
+  const result = await withToken({
     key,
     tokenProvider,
-    initialToken,
+    token,
     signal,
     run: async (activeToken, fromCache) => {
       const { controller: stageController, cleanup } = createStageController(signal);
@@ -982,7 +1018,7 @@ export async function loadRangeDataset({
           ),
         ]);
 
-        return { importMeter, linkedExport, token: activeToken };
+        return { importMeter, linkedExport };
       } catch (error) {
         if (!signal.aborted) stageController.abort(error);
         throw error;
@@ -1029,7 +1065,6 @@ export async function loadRangeDataset({
       holidayRegionSource: snapshot.holidayRegionSource,
     },
     homeMiniJob: homeMiniPlan.status === 'ready' ? homeMiniPlan.job : null,
-    token: result.token,
   };
 }
 
@@ -1054,7 +1089,7 @@ export async function loadDataset(
     to: options.to,
     signal,
     tokenProvider: deps?.tokenProvider,
-    initialToken: token,
+    token,
     now: deps?.now,
   });
 
@@ -1063,7 +1098,7 @@ export async function loadDataset(
   const homeMini = await fetchHomeMiniTelemetry({
     deviceId: result.homeMiniJob.deviceId,
     windows: result.homeMiniJob.windows,
-    token: result.token,
+    token: deps?.tokenProvider ? undefined : token,
     key: options.key,
     tokenProvider: deps?.tokenProvider,
     signal,

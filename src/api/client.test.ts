@@ -1480,3 +1480,156 @@ it('keeps Home Mini loading when re-applying the active range, cancels on range 
   await waitFor(() => expect(forgetSignal?.aborted).toBe(true));
   expect(screen.getByText('No account loaded')).toBeVisible();
 });
+
+it('retries Sessions without tokenBalance when a tokenBalance error bubbles savingSessions to null', async () => {
+  vi.spyOn(Temporal.Now, 'instant').mockReturnValue(Temporal.Instant.from('2026-11-05T12:00:00Z'));
+  vi.spyOn(Temporal.Now, 'plainDateISO').mockReturnValue(Temporal.PlainDate.from('2026-11-05'));
+  setup({ joinedEvents: demoDataset().sessions });
+  const baseFetch = vi.mocked(fetch).getMockImplementation();
+  if (!baseFetch) throw new Error('Expected fetch fixture');
+
+  let sessionsCalls = 0;
+  vi.mocked(fetch).mockImplementation(async (input, init) => {
+    const body = String(init?.body ?? '');
+    if (String(input) === GRAPHQL && body.includes('tokenBalance')) {
+      sessionsCalls = decimal(sessionsCalls).plus(1).toNumber();
+      return response({
+        data: { savingSessions: null },
+        errors: [
+          {
+            message: 'Token balance unavailable',
+            path: ['savingSessions', 'account', 'tokenBalance'],
+          },
+        ],
+      });
+    }
+    if (String(input) === GRAPHQL) {
+      sessionsCalls = decimal(sessionsCalls).plus(1).toNumber();
+    }
+    return baseFetch(input, init);
+  });
+
+  const data = await loadDataset(
+    { key: 'test-key', account: 'A-123', region: 'auto', from: '2026-10-01', to: '2026-11-05' },
+    signal(),
+    { now: Temporal.Instant.from('2026-11-05T12:00:00Z').epochMilliseconds },
+  );
+
+  expect(sessionsCalls).toBe(2);
+  expect(data.sessions.length).toBeGreaterThan(0);
+});
+
+it('handles nullable historical properties, null deviceId, and export-meter Home Mini errors without REST fallback', async () => {
+  vi.spyOn(Temporal.Now, 'instant').mockReturnValue(Temporal.Instant.from('2026-11-05T12:00:00Z'));
+  const calls = setup({ joinedEvents: demoDataset().sessions });
+  const baseFetch = vi.mocked(fetch).getMockImplementation();
+  if (!baseFetch) throw new Error('Expected fetch fixture');
+
+  vi.mocked(fetch).mockImplementation(async (input, init) => {
+    const body = String(init?.body ?? '');
+    if (String(input) === AUTH && body.includes('AccountContext')) {
+      return response({
+        data: {
+          account: {
+            number: 'A-123',
+            billingName: 'Example Holder',
+            properties: [
+              { electricityMeterPoints: null },
+              {
+                electricityMeterPoints: [
+                  {
+                    mpan: '123',
+                    direction: 'IMPORT',
+                    meters: [
+                      {
+                        serialNumber: 'ABC',
+                        smartImportElectricityMeter: { deviceId: null },
+                      },
+                    ],
+                  },
+                  {
+                    mpan: '999',
+                    direction: 'EXPORT',
+                    meters: [
+                      {
+                        serialNumber: 'EXP',
+                        smartImportElectricityMeter: null,
+                      },
+                    ],
+                  },
+                ],
+              },
+            ],
+          },
+        },
+        errors: [
+          {
+            message: 'Not an import meter',
+            path: [
+              'account',
+              'properties',
+              1,
+              'electricityMeterPoints',
+              1,
+              'meters',
+              0,
+              'smartImportElectricityMeter',
+            ],
+          },
+        ],
+      });
+    }
+    return baseFetch(input, init);
+  });
+
+  const data = await loadDataset(
+    { key: 'test-key', account: 'A-123', region: 'auto', from: '2026-10-01', to: '2026-11-05' },
+    signal(),
+    { now: Temporal.Instant.from('2026-11-05T12:00:00Z').epochMilliseconds },
+  );
+
+  expect(calls.some((url) => url.includes('/v1/accounts/'))).toBe(false);
+  expect(data.meterSerials?.import).toBe('ABC');
+  expect(data.warnings).toEqual([]);
+});
+
+it('waits for account refresh across midnight without duplicate consumption fetches and keeps results visible on refresh failure', async () => {
+  let now = Temporal.Instant.from('2026-11-05T23:55:00Z');
+  vi.spyOn(Temporal.Now, 'instant').mockImplementation(() => now);
+  vi.spyOn(Temporal.Now, 'plainDateISO').mockImplementation(() =>
+    now.toZonedDateTimeISO('Europe/London').toPlainDate(),
+  );
+
+  setup({ joinedEvents: demoDataset().sessions });
+  const baseFetch = vi.mocked(fetch).getMockImplementation();
+  if (!baseFetch) throw new Error('Expected fetch fixture');
+
+  let consumptionCalls = 0;
+  let failConsumption = false;
+  vi.mocked(fetch).mockImplementation(async (input, init) => {
+    if (String(input).includes('/consumption/')) {
+      consumptionCalls = decimal(consumptionCalls).plus(1).toNumber();
+      if (failConsumption) return response({}, 500);
+    }
+    return baseFetch(input, init);
+  });
+
+  localStorage.setItem('session-lens.api-key', 'synthetic-key');
+  localStorage.setItem('session-lens.account-number', 'A-123');
+  render(createElement(App));
+
+  await screen.findByRole('table', { name: 'Power down session history' });
+  expect(consumptionCalls).toBe(1);
+
+  now = Temporal.Instant.from('2026-11-06T00:05:00Z');
+  await userEvent.click(screen.getByRole('button', { name: 'Refresh results' }));
+  await waitFor(() =>
+    expect(screen.getByRole('button', { name: 'Refresh results' })).toBeEnabled(),
+  );
+  expect(consumptionCalls).toBe(2);
+
+  failConsumption = true;
+  await userEvent.click(screen.getByRole('button', { name: 'Refresh results' }));
+  await screen.findByRole('alert');
+  expect(screen.getByRole('table', { name: 'Power down session history' })).toBeInTheDocument();
+});
