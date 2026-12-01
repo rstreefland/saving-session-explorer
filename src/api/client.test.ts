@@ -1632,4 +1632,6 @@ it('waits for account refresh across midnight without duplicate consumption fetc
   await userEvent.click(screen.getByRole('button', { name: 'Refresh results' }));
   await screen.findByRole('alert');
   expect(screen.getByRole('table', { name: 'Power down session history' })).toBeInTheDocument();
+  await userEvent.click(screen.getByRole('tab', { name: 'Happy Hours' }));
+  expect(screen.getByRole('table', { name: 'Happy Hours session history' })).toBeInTheDocument();
 });

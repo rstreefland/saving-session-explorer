@@ -160,7 +160,9 @@ export function useSessionData(
   const query = useQuery<LoadedBase>({
     queryKey: rangeKey(request, rangeAccountRevision),
     enabled:
-      request !== null && (Boolean(load) || (loadedAccount !== null && !accountQuery.isFetching)),
+      request !== null &&
+      (Boolean(load) ||
+        (loadedAccount !== null && !accountQuery.isFetching && !accountQuery.isError)),
     placeholderData: (previousData, previousQuery) => {
       if (!request || !previousQuery) return undefined;
       const previousKey = previousQuery.queryKey;
