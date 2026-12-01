@@ -227,7 +227,7 @@ export function useSessionData(
   const base = request ? (query.data ?? fallbackBase) : null;
 
   useEffect(() => {
-    if (!request || !loadedAccount || !base || query.isPlaceholderData) return;
+    if (!request || !loadedAccount || !query.data || query.isPlaceholderData) return;
     client.removeQueries({
       predicate: (cached) => {
         const [prefix, scope, region, , , accountRevision] = cached.queryKey;
@@ -238,7 +238,7 @@ export function useSessionData(
         );
       },
     });
-  }, [client, request, loadedAccount, base, query.isPlaceholderData]);
+  }, [client, request, loadedAccount, query.data, query.isPlaceholderData]);
 
   const loadingBase =
     request !== null && (isRestoring || accountQuery.isFetching || query.isFetching);
