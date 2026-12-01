@@ -296,6 +296,107 @@ test('provisional tooltip opens within the mobile viewport after scrolling', asy
   fitsViewport();
 });
 
+test('provisional clocks stay inline with mobile outcome and usage labels', async () => {
+  await page.viewport(393, 900);
+  await connectedAccount({ homeMini: true });
+  await openApp();
+  const card = page.getBySelector('.mobile-session').first();
+  const outcomeLabel = card.getBySelector('.mobile-source .outcome-label').first();
+  const cardClock = outcomeLabel.getByRole('button', { name: 'Provisional reading' });
+  await expect.element(cardClock).toBeVisible();
+  await document.fonts.ready;
+
+  await card.getByRole('button', { name: /Readings for/ }).click();
+  const usageLabel = card
+    .getBySelector('.calculation-value dt')
+    .filter({ hasText: 'Your usage' })
+    .first();
+  await expect
+    .element(usageLabel.getByRole('button', { name: 'Provisional reading' }))
+    .toBeVisible();
+
+  for (const width of [393, 320]) {
+    await page.viewport(width, 900);
+    fitsViewport();
+
+    const outcomeTextNode = outcomeLabel.element().firstChild;
+    if (!outcomeTextNode) throw new Error('Mobile outcome label text is missing');
+    const outcomeRange = document.createRange();
+    outcomeRange.selectNodeContents(outcomeTextNode);
+    const outcomeTextBounds = outcomeRange.getBoundingClientRect();
+    const cardClockBounds = box(cardClock);
+    expect(cardClockBounds.width).toBe(44);
+    expect(cardClockBounds.height).toBe(44);
+    expect(cardClockBounds.left).toBeGreaterThanOrEqual(
+      decimal(outcomeTextBounds.right).minus(12).toNumber(),
+    );
+    expect(
+      decimal(cardClockBounds.top)
+        .plus(decimal(cardClockBounds.height).div(2))
+        .minus(decimal(outcomeTextBounds.top).plus(decimal(outcomeTextBounds.height).div(2)))
+        .abs()
+        .toNumber(),
+    ).toBeLessThanOrEqual(4);
+
+    const halfHour = card.getBySelector('.half-hour-calculation').first();
+    const labels = halfHour.getBySelector('.calculation-value dt').all();
+    expect(labels).toHaveLength(3);
+    const baselineBounds = box(labels[0]);
+    const usageBounds = box(labels[1]);
+    const changeBounds = box(labels[2]);
+    expect(decimal(baselineBounds.top).minus(usageBounds.top).abs().toNumber()).toBeLessThanOrEqual(
+      2,
+    );
+    expect(
+      decimal(baselineBounds.top).minus(changeBounds.top).abs().toNumber(),
+    ).toBeLessThanOrEqual(2);
+
+    const usageClock = labels[1].getByRole('button', { name: 'Provisional reading' });
+    const usageTextNode = labels[1].element().firstChild;
+    if (!usageTextNode) throw new Error('Your usage label text is missing');
+    const usageRange = document.createRange();
+    usageRange.selectNodeContents(usageTextNode);
+    const usageTextBounds = usageRange.getBoundingClientRect();
+    const usageClockBounds = box(usageClock);
+    expect(usageClockBounds.width).toBe(44);
+    expect(usageClockBounds.height).toBe(44);
+    expect(usageClockBounds.left).toBeGreaterThanOrEqual(
+      decimal(usageTextBounds.right).minus(12).toNumber(),
+    );
+    expect(
+      decimal(usageClockBounds.top)
+        .plus(decimal(usageClockBounds.height).div(2))
+        .minus(decimal(usageTextBounds.top).plus(decimal(usageTextBounds.height).div(2)))
+        .abs()
+        .toNumber(),
+    ).toBeLessThanOrEqual(4);
+
+    usageClock.element().scrollIntoView({ block: 'center' });
+    const usageClockBeforeClick = box(usageClock);
+    await usageClock.click();
+    await expect.element(page.getByRole('tooltip')).toBeVisible();
+    const clickedUsageClockBounds = box(usageClock);
+    expect(
+      decimal(clickedUsageClockBounds.left).minus(usageClockBeforeClick.left).abs().toNumber(),
+    ).toBeLessThanOrEqual(1);
+    expect(
+      decimal(clickedUsageClockBounds.top).minus(usageClockBeforeClick.top).abs().toNumber(),
+    ).toBeLessThanOrEqual(1);
+
+    cardClock.element().scrollIntoView({ block: 'center' });
+    const cardClockBeforeClick = box(cardClock);
+    await cardClock.click();
+    await expect.element(page.getByRole('tooltip')).toBeVisible();
+    const clickedCardClockBounds = box(cardClock);
+    expect(
+      decimal(clickedCardClockBounds.left).minus(cardClockBeforeClick.left).abs().toNumber(),
+    ).toBeLessThanOrEqual(1);
+    expect(
+      decimal(clickedCardClockBounds.top).minus(cardClockBeforeClick.top).abs().toNumber(),
+    ).toBeLessThanOrEqual(1);
+  }
+});
+
 test('overview clocks preserve metric row heights and touch targets', async () => {
   await page.viewport(393, 900);
   await connectedAccount({ homeMini: true });
