@@ -123,11 +123,26 @@
   font-family: 'DM Sans', sans-serif;
 }
 
+.history-table .result-summary > .numeric {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+}
+
 .outcome-label {
-  display: block;
+  display: flex;
+  align-items: center;
+  gap: 4px;
   font-weight: 400;
   font-size: var(--results-primary-size);
   line-height: 1.5;
+}
+
+.outcome-label .tooltip-icon,
+.mobile-energy .tooltip-icon,
+.history-table .result-summary .tooltip-icon {
+  flex-shrink: 0;
+  margin: -11px -8px -11px -8px;
 }
 
 .outcome-positive {
@@ -576,6 +591,9 @@
   margin-top: 3px;
 }
 .mobile-energy-main {
+  display: flex;
+  align-items: center;
+  gap: 4px;
   font-size: var(--results-primary-size);
 }
 .mobile-source-reward {

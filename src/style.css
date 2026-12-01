@@ -520,9 +520,7 @@ th {
   }
 }
 
-.tooltip-trigger,
-.tooltip-trigger:hover:not(:disabled),
-.tooltip-trigger:active:not(:disabled) {
+.tooltip-trigger {
   display: inline;
   padding: 0;
   border: 0;
@@ -533,6 +531,14 @@ th {
   text-align: left;
   text-decoration: underline dotted;
   text-underline-offset: 4px;
+}
+
+.tooltip-trigger:hover:not(:disabled),
+.tooltip-trigger:active:not(:disabled) {
+  border: 0;
+  background: transparent;
+  box-shadow: none;
+  transform: none;
 }
 
 .history-table thead .tooltip-trigger,
@@ -636,10 +642,16 @@ th {
 .calculation-contribution dt {
   display: flex;
   align-items: center;
-  flex-wrap: wrap;
+  flex-wrap: nowrap;
   gap: 4px;
+  white-space: nowrap;
   color: var(--muted);
   font-size: var(--results-secondary-size);
+}
+
+.calculation-value dt .tooltip-icon {
+  flex-shrink: 0;
+  margin: -13px -8px -13px -8px;
 }
 
 .calculation-value dd,
@@ -917,7 +929,10 @@ th {
   }
 
   .calculation-values {
-    grid-template-columns: minmax(0, 1fr) auto minmax(0, 1fr) auto minmax(0, 1fr);
+    grid-template-columns: minmax(max-content, 1fr) auto minmax(max-content, 1fr) auto minmax(
+        max-content,
+        1fr
+      );
     gap: 6px;
   }
 
@@ -1213,9 +1228,7 @@ th {
   font-weight: 400;
 }
 
-.tooltip-trigger.tooltip-icon,
-.tooltip-trigger.tooltip-icon:hover:not(:disabled),
-.tooltip-trigger.tooltip-icon:active:not(:disabled) {
+.tooltip-trigger.tooltip-icon {
   display: inline-flex;
   align-items: center;
   justify-content: center;
