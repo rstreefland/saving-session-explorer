@@ -647,7 +647,7 @@ async function fetchAccountContext({
       } else if (path[1] === 'number' || path[1] === 'billingName') {
         hasProfileError = true;
       } else if (path[1] === 'properties') {
-        if (path.at(-1) === 'smartImportElectricityMeter') {
+        if (path.includes('smartImportElectricityMeter')) {
           hasHomeMiniError = true;
         } else {
           hasPropertiesError = true;
@@ -1122,77 +1122,107 @@ async function syncMeterReadings({
 
     const otherSerials = incremental ? serials.filter((serial) => serial !== existing.serial) : [];
 
-    const [fetched, otherProbes] = await Promise.all([
-      Promise.all(
-        spans.map(async ([spanStart, spanEnd]) => ({
-          spanStart,
-          spanEnd,
-          readings: await fetchReadings(
+    let fetched: { spanStart: number; spanEnd: number; readings: Reading[] }[] | null = null;
+    let otherProbes: { serial: string; latest: number | null }[] = [];
+
+    try {
+      [fetched, otherProbes] = await Promise.all([
+        Promise.all(
+          spans.map(async ([spanStart, spanEnd]) => ({
+            spanStart,
+            spanEnd,
+            readings: await fetchReadings(
+              key,
+              point.mpan,
+              existing.serial,
+              instantString(spanStart),
+              instantString(spanEnd),
+              signal,
+              token,
+            ),
+          })),
+        ),
+        Promise.all(
+          otherSerials.map((serial) =>
+            probeSerialLatest({ key, mpan: point.mpan, serial, signal, token }),
+          ),
+        ),
+      ]);
+    } catch (error) {
+      if (
+        serials.length <= 1 ||
+        signal.aborted ||
+        !(error instanceof HttpError) ||
+        error.status !== 404
+      ) {
+        throw error;
+      }
+    }
+
+    if (fetched) {
+      let readings = existing.readings;
+      let covered = mergeSpans(existing.covered);
+
+      for (const part of fetched) {
+        readings = mergeSpanReadings({
+          existing: readings,
+          incoming: part.readings,
+          spanStart: part.spanStart,
+          spanEnd: part.spanEnd,
+        });
+        covered = recordSettledSpan({
+          covered,
+          startMs: part.spanStart,
+          endMs: part.spanEnd,
+          readings,
+          now,
+        });
+      }
+
+      const currentLatest = latestValidReadingEnd(readings);
+      const newerOther = pickLatestSerial(otherProbes);
+      if (
+        newerOther?.latest != null &&
+        (currentLatest === null || newerOther.latest > currentLatest)
+      ) {
+        const existingProbe = await probeSerialLatest({
+          key,
+          mpan: point.mpan,
+          serial: existing.serial,
+          signal,
+          token,
+        });
+        const pair = [existingProbe, newerOther].sort((a, b) =>
+          a.serial < b.serial ? -1 : a.serial > b.serial ? 1 : 0,
+        );
+        const winner = pickLatestSerial(pair);
+
+        if (winner && winner.serial !== existing.serial) {
+          const replacementReadings = await fetchReadings(
             key,
             point.mpan,
-            existing.serial,
-            instantString(spanStart),
-            instantString(spanEnd),
+            winner.serial,
+            historyStart,
+            end,
             signal,
             token,
-          ),
-        })),
-      ),
-      Promise.all(
-        otherSerials.map((serial) =>
-          probeSerialLatest({ key, mpan: point.mpan, serial, signal, token }),
-        ),
-      ),
-    ]);
+          );
+          return {
+            serial: winner.serial,
+            readings: replacementReadings,
+            covered: recordSettledSpan({
+              covered: [],
+              startMs,
+              endMs,
+              readings: replacementReadings,
+              now,
+            }),
+          };
+        }
+      }
 
-    let readings = existing.readings;
-    let covered = mergeSpans(existing.covered);
-
-    for (const part of fetched) {
-      readings = mergeSpanReadings({
-        existing: readings,
-        incoming: part.readings,
-        spanStart: part.spanStart,
-        spanEnd: part.spanEnd,
-      });
-      covered = recordSettledSpan({
-        covered,
-        startMs: part.spanStart,
-        endMs: part.spanEnd,
-        readings,
-        now,
-      });
+      return { serial: existing.serial, readings, covered };
     }
-
-    const currentLatest = latestValidReadingEnd(readings);
-    const newerOther = pickLatestSerial(otherProbes);
-    if (
-      newerOther?.latest != null &&
-      (currentLatest === null || newerOther.latest > currentLatest)
-    ) {
-      const replacementReadings = await fetchReadings(
-        key,
-        point.mpan,
-        newerOther.serial,
-        historyStart,
-        end,
-        signal,
-        token,
-      );
-      return {
-        serial: newerOther.serial,
-        readings: replacementReadings,
-        covered: recordSettledSpan({
-          covered: [],
-          startMs,
-          endMs,
-          readings: replacementReadings,
-          now,
-        }),
-      };
-    }
-
-    return { serial: existing.serial, readings, covered };
   }
 
   const resolved = await resolveMeterReadings({

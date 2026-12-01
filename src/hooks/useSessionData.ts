@@ -83,6 +83,24 @@ const queryKey = (request: Request | null) =>
       ]
     : ['sessions', 'idle'];
 
+function preserveHomeMiniCache({
+  source,
+  importMeter,
+}: {
+  source: { readonly serial: string; readonly readings: Reading[] } | null | undefined;
+  importMeter: MeterReadingCache;
+}): { serial: string; readings: Reading[] } | null {
+  if (!source || source.serial !== importMeter.serial) return null;
+
+  const readings = mergeHomeMiniCache({
+    existing: source.readings,
+    incoming: [],
+    standardImports: importMeter.readings,
+  });
+
+  return readings.length > 0 ? { serial: importMeter.serial, readings } : null;
+}
+
 function buildHydratedDataset({
   cached,
   from,
@@ -238,17 +256,10 @@ export function useSessionData(
               incremental: false,
             });
 
-            const preservedHomeMini =
-              inMemory.homeMini && inMemory.homeMini.serial === rangeResult.importMeter.serial
-                ? {
-                    serial: rangeResult.importMeter.serial,
-                    readings: mergeHomeMiniCache({
-                      existing: inMemory.homeMini.readings,
-                      incoming: [],
-                      standardImports: rangeResult.importMeter.readings,
-                    }),
-                  }
-                : null;
+            const preservedHomeMini = preserveHomeMiniCache({
+              source: inMemory.homeMini,
+              importMeter: rangeResult.importMeter,
+            });
 
             if (activeScope.current === requestScope && !signal.aborted) {
               persistScopeCache({
@@ -309,19 +320,12 @@ export function useSessionData(
               incremental: Boolean(!needsFullRefresh && diskCached),
             });
 
-            const preservedHomeMini =
-              !needsFullRefresh &&
-              diskCached?.homeMini &&
-              diskCached.homeMini.serial === rangeResult.importMeter.serial
-                ? {
-                    serial: rangeResult.importMeter.serial,
-                    readings: mergeHomeMiniCache({
-                      existing: diskCached.homeMini.readings,
-                      incoming: [],
-                      standardImports: rangeResult.importMeter.readings,
-                    }),
-                  }
-                : null;
+            const preservedHomeMini = needsFullRefresh
+              ? null
+              : preserveHomeMiniCache({
+                  source: diskCached?.homeMini,
+                  importMeter: rangeResult.importMeter,
+                });
 
             if (activeScope.current === requestScope && !signal.aborted) {
               committedRefreshRef.current = {

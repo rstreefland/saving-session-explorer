@@ -1898,4 +1898,64 @@ describe('review hardening regressions', () => {
       'cached readings could not be removed',
     );
   });
+
+  it('does not switch back to an older meter during multi-serial incremental sync on a historical range', async () => {
+    const oldMeterReading = {
+      interval_start: '2026-05-31T23:30:00Z',
+      interval_end: '2026-06-01T00:00:00Z',
+      consumption: '0.2',
+    };
+    const newMeterReading = {
+      interval_start: '2026-11-29T23:30:00Z',
+      interval_end: '2026-11-30T00:00:00Z',
+      consumption: '0.3',
+    };
+
+    setup({ meters: 2 });
+    const ordinaryFetch = vi.mocked(fetch).getMockImplementation();
+    if (!ordinaryFetch) throw new Error('Expected fetch fixture');
+
+    vi.mocked(fetch).mockImplementation(async (input, init) => {
+      const url = String(input);
+      if (url.includes('/consumption/')) {
+        const isProbe = url.includes('order_by=-period');
+        if (url.includes('/meters/ABC/')) {
+          return response({ results: isProbe ? [oldMeterReading] : [], next: null });
+        }
+        if (url.includes('/meters/REPLACEMENT/')) {
+          return response({ results: isProbe ? [newMeterReading] : [], next: null });
+        }
+      }
+      return ordinaryFetch(input, init);
+    });
+
+    const { snapshot, token } = await loadAccountSnapshot({
+      key: options.key,
+      account: options.account,
+      region: options.region,
+      signal: signal(),
+    });
+
+    const janStart = Temporal.Instant.from('2026-01-01T00:00:00Z').epochMilliseconds;
+    const febStart = Temporal.Instant.from('2026-02-01T00:00:00Z').epochMilliseconds;
+
+    const result = await loadRangeReadings({
+      key: options.key,
+      snapshot,
+      from: '2026-01-01',
+      to: '2026-01-31',
+      signal: signal(),
+      initialToken: token,
+      existingImport: {
+        serial: 'REPLACEMENT',
+        readings: [],
+        covered: [[janStart, febStart]],
+      },
+      existingExport: { status: 'none' },
+      incremental: true,
+      now: Temporal.Instant.from('2026-11-30T12:00:00Z').epochMilliseconds,
+    });
+
+    expect(result.importMeter.serial).toBe('REPLACEMENT');
+  });
 });

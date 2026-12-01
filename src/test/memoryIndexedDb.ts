@@ -1,3 +1,5 @@
+import { decimal } from '../domain/decimal';
+
 export function createMemoryIndexedDb() {
   const stores = new Map<string, Map<string, unknown>>();
   let failDelete = false;
@@ -15,7 +17,7 @@ export function createMemoryIndexedDb() {
       };
 
       queueMicrotask(() => {
-        openHandles += 1;
+        openHandles = decimal(openHandles).plus(1).toNumber();
         let closed = false;
         const db = {
           onversionchange: null as (() => void) | null,
@@ -57,7 +59,7 @@ export function createMemoryIndexedDb() {
           close: () => {
             if (!closed) {
               closed = true;
-              openHandles -= 1;
+              openHandles = decimal(openHandles).minus(1).toNumber();
             }
           },
         };
@@ -72,7 +74,7 @@ export function createMemoryIndexedDb() {
       return request;
     },
     deleteDatabase(name: string) {
-      deleteCalls += 1;
+      deleteCalls = decimal(deleteCalls).plus(1).toNumber();
       const request = {
         onsuccess: null as (() => void) | null,
         onerror: null as (() => void) | null,

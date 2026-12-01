@@ -25,7 +25,7 @@ const plainDate = z.string().date();
 const readingSpanSchema = z.tuple([z.number(), z.number()]);
 
 const cachedSessionSchema = sessionSchema.extend({
-  rewardPerKwhInOctoPoints: numericSchema.nullable().nullish(),
+  rewardPerKwhInOctoPoints: numericSchema.nullish(),
 });
 
 const cachedHomeMiniReadingSchema = readingSchema.extend({

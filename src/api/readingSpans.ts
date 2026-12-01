@@ -77,6 +77,34 @@ export function mergeSpanReadings({
   return [...kept, ...scopedIncoming];
 }
 
+function earliestRecentMissingSlot({
+  startMs,
+  endMs,
+  readings,
+  now,
+}: {
+  startMs: number;
+  endMs: number;
+  readings: readonly Reading[];
+  now: number;
+}): number | null {
+  const completedEnd = roundHalfHour(now, 'floor');
+  const checkEnd = endMs < completedEnd ? endMs : completedEnd;
+  const recentCutoff = Temporal.Instant.fromEpochMilliseconds(now).subtract({
+    milliseconds: RECENT_GAP_LOOKBACK_MS,
+  }).epochMilliseconds;
+  const checkStart = roundHalfHour(startMs > recentCutoff ? startMs : recentCutoff, 'ceil');
+
+  if (checkStart >= checkEnd) return null;
+
+  const occupied = new Set(readings.map((reading) => milliseconds(reading.interval_start)));
+  for (let time = checkStart; time < checkEnd; time = addMilliseconds(time, HALF_HOUR)) {
+    if (!occupied.has(time)) return time;
+  }
+
+  return null;
+}
+
 /**
  * Cap the settled upper bound of a fetched span so future half-hours and unsettled
  * recent DCC-lag tails are never marked permanently covered.
@@ -94,24 +122,11 @@ export function settledUpperBound({
 }): number {
   const completedEnd = roundHalfHour(now, 'floor');
   const cappedEnd = endMs < completedEnd ? endMs : completedEnd;
-
   if (cappedEnd <= startMs) return startMs;
 
-  const recentCutoff = Temporal.Instant.fromEpochMilliseconds(now).subtract({
-    milliseconds: RECENT_GAP_LOOKBACK_MS,
-  }).epochMilliseconds;
-  const checkStart = roundHalfHour(startMs > recentCutoff ? startMs : recentCutoff, 'ceil');
-
-  if (checkStart >= cappedEnd) return cappedEnd;
-
-  const occupied = new Set(readings.map((reading) => milliseconds(reading.interval_start)));
-  for (let time = checkStart; time < cappedEnd; time = addMilliseconds(time, HALF_HOUR)) {
-    if (!occupied.has(time)) {
-      return time > startMs ? time : startMs;
-    }
-  }
-
-  return cappedEnd;
+  const earliestMissing = earliestRecentMissingSlot({ startMs, endMs: cappedEnd, readings, now });
+  if (earliestMissing === null) return cappedEnd;
+  return earliestMissing > startMs ? earliestMissing : startMs;
 }
 
 export function incrementalSyncSpans({
@@ -128,28 +143,10 @@ export function incrementalSyncSpans({
   now: number;
 }): ReadingSpan[] {
   const spans: ReadingSpan[] = [...subtractCoveredSpans({ start, end, covered })];
+  const earliestMissing = earliestRecentMissingSlot({ startMs: start, endMs: end, readings, now });
 
-  const completedEnd = roundHalfHour(now, 'floor');
-  const checkEnd = end < completedEnd ? end : completedEnd;
-  const recentCutoff = Temporal.Instant.fromEpochMilliseconds(now).subtract({
-    milliseconds: RECENT_GAP_LOOKBACK_MS,
-  }).epochMilliseconds;
-  const checkStart = roundHalfHour(start > recentCutoff ? start : recentCutoff, 'ceil');
-
-  if (checkStart < checkEnd) {
-    const occupied = new Set(readings.map((reading) => milliseconds(reading.interval_start)));
-    let earliestMissing: number | null = null;
-
-    for (let time = checkStart; time < checkEnd; time = addMilliseconds(time, HALF_HOUR)) {
-      if (!occupied.has(time)) {
-        earliestMissing = time;
-        break;
-      }
-    }
-
-    if (earliestMissing !== null) {
-      spans.push([earliestMissing, end]);
-    }
+  if (earliestMissing !== null) {
+    spans.push([earliestMissing, end]);
   }
 
   return mergeSpans(spans);

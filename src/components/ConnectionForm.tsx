@@ -190,7 +190,16 @@ export function ConnectionForm({
               {busy ? 'Loading…' : 'Connect & compare'}
             </button>
             {!connected && (
-              <button type="button" className="secondary" disabled={busy} onClick={onDemo}>
+              <button
+                type="button"
+                className="secondary"
+                disabled={busy}
+                onClick={() => {
+                  forgetAttempt.current = decimal(forgetAttempt.current).plus(1).toNumber();
+                  setError('');
+                  onDemo();
+                }}
+              >
                 Try demo
               </button>
             )}
