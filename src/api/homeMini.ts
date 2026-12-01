@@ -17,6 +17,7 @@ import type { Dataset, Reading } from '../domain/types';
 z.config({ jitless: true });
 
 const HALF_HOUR = 1_800_000;
+const HOME_MINI_CONCURRENCY = 3;
 
 export const HOME_MINI_WARNING =
   'Home Mini fallback could not be loaded completely. Standard meter readings are still used.';
@@ -182,6 +183,7 @@ function missingHomeMiniWindows({
   const toTime = milliseconds(to);
   const start = roundHalfHour(fromTime > oldest ? fromTime : oldest, 'ceil');
   const end = roundHalfHour(toTime < now ? toTime : now, 'floor');
+  if (start >= end) return [];
   const occupied = new Set(readings.map((r) => milliseconds(r.interval_start)));
   const windows: HomeMiniWindow[] = [];
 
@@ -211,6 +213,7 @@ export function planHomeMiniFallback({
   from,
   to,
   readings,
+  priorityDays,
   now,
 }: {
   agreements: HomeMiniAgreements;
@@ -219,6 +222,7 @@ export function planHomeMiniFallback({
   from: string;
   to: string;
   readings: Reading[];
+  priorityDays?: ReadonlySet<string>;
   now?: number;
 }): HomeMiniPlan {
   const ascendingWindows = missingHomeMiniWindows({ from, to, readings, now });
@@ -244,11 +248,24 @@ export function planHomeMiniFallback({
     end: ascendingWindows[decimal(ascendingWindows.length).minus(1).toNumber()][1],
   };
 
+  const descending = [...ascendingWindows].reverse();
+  const windows =
+    priorityDays && priorityDays.size > 0
+      ? [
+          ...descending.filter(([windowStart]) =>
+            priorityDays.has(instantString(windowStart).slice(0, 10)),
+          ),
+          ...descending.filter(
+            ([windowStart]) => !priorityDays.has(instantString(windowStart).slice(0, 10)),
+          ),
+        ]
+      : descending;
+
   return {
     status: 'ready',
     job: {
       deviceId,
-      windows: [...ascendingWindows].reverse(),
+      windows,
       range,
     },
   };
@@ -296,26 +313,44 @@ export async function fetchHomeMiniTelemetry({
 }): Promise<HomeMiniTelemetryResult> {
   const readings: Reading[] = [];
 
-  try {
-    // Daily requests work where larger telemetry ranges can fail. Stop on failure
-    // (including rate limiting), preserving any successful days and standard data.
-    for (const [from, to] of windows) {
-      const raw = await queryHomeMiniAuth({
-        query: TELEMETRY_QUERY,
-        variables: { device: deviceId, start: instantString(from), end: instantString(to) },
-        token,
-        key,
-        tokenProvider,
-        signal,
-      });
-      readings.push(...parseHomeMiniCandidates(raw, from, to));
+  // Daily requests work where larger telemetry ranges can fail. Run bounded batches
+  // and stop scheduling further batches on failure (including rate limiting),
+  // preserving any successful days and standard data.
+  for (
+    let index = 0;
+    index < windows.length;
+    index = decimal(index).plus(HOME_MINI_CONCURRENCY).toNumber()
+  ) {
+    signal.throwIfAborted();
+    const batchEnd = decimal(index).plus(HOME_MINI_CONCURRENCY).toNumber();
+    const batch = windows.slice(index, batchEnd);
+
+    const settled = await Promise.allSettled(
+      batch.map(async ([from, to]) => {
+        const raw = await queryHomeMiniAuth({
+          query: TELEMETRY_QUERY,
+          variables: { device: deviceId, start: instantString(from), end: instantString(to) },
+          token,
+          key,
+          tokenProvider,
+          signal,
+        });
+        return parseHomeMiniCandidates(raw, from, to);
+      }),
+    );
+
+    signal.throwIfAborted();
+
+    let failed = false;
+    for (const outcome of settled) {
+      if (outcome.status === 'fulfilled') readings.push(...outcome.value);
+      else failed = true;
     }
 
-    return { readings, unavailable: false };
-  } catch (error) {
-    if (signal.aborted) throw error;
-    return { readings, unavailable: true };
+    if (failed) return { readings, unavailable: true };
   }
+
+  return { readings, unavailable: false };
 }
 
 export async function fillHomeMiniGaps(options: {

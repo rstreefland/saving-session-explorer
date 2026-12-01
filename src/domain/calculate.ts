@@ -151,7 +151,7 @@ export function indexDatasetReadings(
   };
 }
 
-function isSupportedSession(session: Session): boolean {
+export function isSupportedSession(session: Session): boolean {
   const start = local(session.startAt);
   const end = local(session.endAt);
   const duration = start.until(end, { largestUnit: 'hours' }).total('milliseconds');

@@ -142,26 +142,44 @@ function setup({
           return response({ data: { obtainKrakenToken: { token: 'jwt' } } });
 
         if (query.includes('AccountContext')) {
-          const agreements = homeMiniTelemetry
-            ? [
+          const properties = [
+            {
+              electricityMeterPoints: [
                 {
-                  meterPoint: {
-                    mpan: '123',
-                    meters: [
-                      {
-                        serialNumber: 'ABC',
-                        smartImportElectricityMeter: { deviceId: 'mini-1' },
-                      },
-                    ],
-                  },
+                  mpan: '123',
+                  direction: 'IMPORT',
+                  meters: Array.from({ length: meters }, (_, index) => {
+                    const serialNumber = index === 0 ? 'ABC' : 'REPLACEMENT';
+                    return {
+                      serialNumber,
+                      smartImportElectricityMeter:
+                        homeMiniTelemetry && serialNumber === 'ABC' ? { deviceId: 'mini-1' } : null,
+                    };
+                  }),
                 },
-              ]
-            : [];
+                ...(exports
+                  ? [
+                      {
+                        mpan: '456',
+                        direction: 'EXPORT',
+                        meters:
+                          exportFailure === 'discovery'
+                            ? [
+                                { serialNumber: 'EXP', smartImportElectricityMeter: null },
+                                { serialNumber: 'OLD-EXP', smartImportElectricityMeter: null },
+                              ]
+                            : [{ serialNumber: 'EXP', smartImportElectricityMeter: null }],
+                      },
+                    ]
+                  : []),
+              ],
+            },
+          ];
 
           return profileUnavailable
             ? response({
                 data: {
-                  account: { number: null, billingName: null, electricityAgreements: agreements },
+                  account: { number: null, billingName: null, properties },
                 },
                 errors: [{ path: ['account', 'billingName'], message: 'Profile unavailable' }],
               })
@@ -170,7 +188,7 @@ function setup({
                   account: {
                     number: 'A-123',
                     billingName: holderName,
-                    electricityAgreements: agreements,
+                    properties,
                   },
                 },
               });
@@ -207,11 +225,22 @@ function setup({
                 : [],
               eventCount: 1,
               account: {
+                tokenBalance: tokenFailure ? null : tokenBalance,
                 signedUpMeterPoint: registered ? { mpan: '123', gspGroupId: gsp } : null,
                 joinedEvents,
               },
             },
           },
+          ...(tokenFailure
+            ? {
+                errors: [
+                  {
+                    path: ['savingSessions', 'account', 'tokenBalance'],
+                    message: 'Token balance unavailable',
+                  },
+                ],
+              }
+            : {}),
         });
 
       if (url.includes('accounts/'))
@@ -248,7 +277,7 @@ function setup({
           ? response({}, 503)
           : response(region ? { 'england-and-wales': { events: [{ date: '2026-08-31' }] } } : {});
 
-      expect((init.headers as Record<string, string>).Authorization).toContain('Basic');
+      expect((init.headers as Record<string, string>).Authorization).toBe('JWT jwt');
 
       const serial = decodeURIComponent(url.split('/meters/')[1].split('/')[0]);
 
@@ -262,7 +291,7 @@ function setup({
 }
 
 describe('dataset orchestration', () => {
-  it('uses migrated backend, registered MPAN, 60 extra days and holiday calendar', async () => {
+  it('uses migrated backend, registered MPAN, tightened history window and holiday calendar', async () => {
     const calls = setup();
     const data = await loadDataset(options, signal());
 
@@ -271,10 +300,35 @@ describe('dataset orchestration', () => {
     expect(data.accountHolderName).toBe('Test Account Holder');
     expect(data.holidays).toEqual(['2026-08-31']);
     expect(data.warnings).toEqual([]);
-    expect(calls.find((c) => c.includes('consumption'))).toContain('2026-08-01T23');
+    expect(calls.find((c) => c.includes('consumption'))).toContain('2026-09-30T23');
+    expect(calls.some((c) => c.includes('accounts/'))).toBe(false);
     expect(vi.mocked(fetch).mock.calls.find((c) => c[0] === GRAPHQL)?.[1]?.headers).toMatchObject({
       Authorization: 'jwt',
     });
+  });
+
+  it('extends history window only to the earliest needed baseline reference day for Power down sessions', async () => {
+    const calls = setup({
+      joinedEvents: [
+        {
+          eventId: 10,
+          startAt: '2026-10-15T17:00:00+01:00',
+          endAt: '2026-10-15T18:00:00+01:00',
+          eventType: 'TURN_DOWN',
+          resultsStatus: 'CALCULATING',
+          resultsSetAt: null,
+          energyDeltaKwh: null,
+          baselineConsumptionDeltaKwh: null,
+          consumptionDeltaKwh: null,
+          rewardGivenInOctoPoints: null,
+        },
+      ],
+    });
+
+    await loadDataset({ ...options, from: '2026-10-15', to: '2026-10-20' }, signal());
+    expect(calls.find((c) => c.includes('consumption'))).toContain(
+      'period_from=2026-09-30T23%3A00%3A00Z',
+    );
   });
 
   it('loads linked export', async () => {
@@ -720,10 +774,12 @@ it('refreshes the selected meter when newer half-hour readings arrive on another
 
   await waitFor(() => expect(screen.getByText(/Import meter: REPLACEMENT/)).toBeInTheDocument());
   const historyCalls = calls.filter((url) => url.includes('period_from='));
+  const probeCalls = calls.filter((url) => url.includes('page_size=100'));
 
-  expect(historyCalls).toHaveLength(2);
-  expect(historyCalls[0]).toContain('/meters/ABC/');
-  expect(historyCalls[1]).toContain('/meters/REPLACEMENT/');
+  expect(probeCalls).toHaveLength(0);
+  expect(historyCalls).toHaveLength(4);
+  expect(historyCalls.filter((url) => url.includes('/meters/ABC/'))).toHaveLength(2);
+  expect(historyCalls.filter((url) => url.includes('/meters/REPLACEMENT/'))).toHaveLength(2);
 });
 
 it('keeps estimates stable when the range starts before the oldest event in a complete calendar', async () => {
@@ -982,18 +1038,15 @@ it('keeps session results usable when loading tokens fails', async () => {
   expect(screen.getByRole('tab', { name: 'Happy Hours' })).toHaveTextContent('••• tokens');
 });
 
-it('renders session results while the Happy Hours token request is stalled', async () => {
-  setup({ joinedEvents: demoDataset().sessions });
+it('loads Happy Hours token balance inside Sessions without a separate token request', async () => {
+  setup({ tokenBalance: 4, joinedEvents: demoDataset().sessions });
   const ordinaryFetch = vi.mocked(fetch).getMockImplementation();
   if (!ordinaryFetch) throw new Error('Expected fetch fixture');
-  let finish: (response: Response) => void = () => {
-    throw new Error('Expected token request');
-  };
+  let separateTokenRequests = 0;
   vi.mocked(fetch).mockImplementation(async (input, init) => {
-    if (String(init?.body).includes('HappyHourTokens'))
-      return new Promise<Response>((resolve) => {
-        finish = resolve;
-      });
+    if (String(init?.body).includes('HappyHourTokens')) {
+      separateTokenRequests = decimal(separateTokenRequests).plus(1).toNumber();
+    }
     return ordinaryFetch(input, init);
   });
   localStorage.setItem('session-lens.api-key', 'test-key');
@@ -1004,21 +1057,18 @@ it('renders session results while the Happy Hours token request is stalled', asy
     await screen.findByRole('table', { name: 'Power down session history' }),
   ).toBeInTheDocument();
   const tab = screen.getByRole('tab', { name: 'Happy Hours' });
-  expect(tab).toHaveAccessibleDescription('Loading Happy Hours token balance.');
-  expect(tab).toHaveTextContent('••• tokens');
-  expect(screen.getByRole('button', { name: 'Refresh results' })).toBeEnabled();
-
-  finish(Response.json({ data: { savingSessions: { account: { tokenBalance: 4 } } } }));
-  await waitFor(() => expect(tab).toHaveTextContent('4 tokens'));
+  expect(tab).toHaveTextContent('4 tokens');
+  expect(separateTokenRequests).toBe(0);
 });
 
-it('starts account and holiday fetches before Kraken token auth finishes and isolates AccountContext partial errors', async () => {
+it('starts holiday fetches before Kraken token auth finishes, isolates AccountContext partial errors, and falls back to REST account lookup', async () => {
   setup({ joinedEvents: [] });
   const ordinaryFetch = vi.mocked(fetch).getMockImplementation();
   if (!ordinaryFetch) throw new Error('Expected fetch fixture');
 
   let releaseToken: (res: Response) => void = () => {};
   const startedBeforeToken: string[] = [];
+  let restAccountCalls = 0;
 
   vi.mocked(fetch).mockImplementation(async (input, init) => {
     const url = String(input);
@@ -1028,8 +1078,11 @@ it('starts account and holiday fetches before Kraken token auth finishes and iso
         releaseToken = resolve;
       });
     }
-    if (url.includes('accounts/') || url.includes('bank-holidays.json')) {
+    if (url.includes('bank-holidays.json')) {
       startedBeforeToken.push(url);
+    }
+    if (url.includes('accounts/')) {
+      restAccountCalls = decimal(restAccountCalls).plus(1).toNumber();
     }
     if (url === AUTH && body.includes('AccountContext')) {
       return response({
@@ -1037,24 +1090,25 @@ it('starts account and holiday fetches before Kraken token auth finishes and iso
           account: {
             number: 'A-123',
             billingName: 'Test Holder',
-            electricityAgreements: null,
+            properties: null,
           },
         },
-        errors: [{ path: ['account', 'electricityAgreements'], message: 'Agreements error' }],
+        errors: [{ path: ['account', 'properties'], message: 'Properties error' }],
       });
     }
     return ordinaryFetch(input, init);
   });
 
   const pending = loadDataset(options, signal());
-  await waitFor(() => expect(startedBeforeToken).toHaveLength(2));
+  await waitFor(() => expect(startedBeforeToken).toHaveLength(1));
   releaseToken(response({ data: { obtainKrakenToken: { token: 'jwt' } } }));
 
   const data = await pending;
   expect(data.accountHolderName).toBe('Test Holder');
+  expect(restAccountCalls).toBe(1);
 });
 
-it('shares one Kraken token across dataset and Happy Hours token loads and caches bank holidays for 1 hour', async () => {
+it('reuses the account snapshot on range changes, shares one Kraken token, and caches bank holidays for 1 hour', async () => {
   let now = Temporal.Instant.from('2026-11-29T12:00:00Z');
   vi.spyOn(Temporal.Now, 'instant').mockImplementation(() => now);
   vi.spyOn(Temporal.Now, 'plainDateISO').mockReturnValue(Temporal.PlainDate.from('2026-11-29'));
@@ -1066,6 +1120,8 @@ it('shares one Kraken token across dataset and Happy Hours token loads and cache
   let tokenCalls = 0;
   let holidayCalls = 0;
   let accountContextCalls = 0;
+  let sessionsCalls = 0;
+  let consumptionCalls = 0;
   let homeMiniDeviceCalls = 0;
 
   vi.mocked(fetch).mockImplementation(async (input, init) => {
@@ -1076,6 +1132,12 @@ it('shares one Kraken token across dataset and Happy Hours token loads and cache
     }
     if (url === AUTH && body.includes('AccountContext')) {
       accountContextCalls = decimal(accountContextCalls).plus(1).toNumber();
+    }
+    if (url === GRAPHQL && body.includes('Sessions')) {
+      sessionsCalls = decimal(sessionsCalls).plus(1).toNumber();
+    }
+    if (url.includes('/consumption/')) {
+      consumptionCalls = decimal(consumptionCalls).plus(1).toNumber();
     }
     if (url === AUTH && body.includes('HomeMiniDevices')) {
       homeMiniDeviceCalls = decimal(homeMiniDeviceCalls).plus(1).toNumber();
@@ -1098,6 +1160,8 @@ it('shares one Kraken token across dataset and Happy Hours token loads and cache
   expect(tokenCalls).toBe(1);
   expect(holidayCalls).toBe(1);
   expect(accountContextCalls).toBe(1);
+  expect(sessionsCalls).toBe(1);
+  expect(consumptionCalls).toBe(1);
   expect(homeMiniDeviceCalls).toBe(0);
 
   await userEvent.click(screen.getByRole('button', { name: 'Custom dates' }));
@@ -1105,17 +1169,19 @@ it('shares one Kraken token across dataset and Happy Hours token loads and cache
     target: { value: '2026-10-15' },
   });
   await userEvent.click(screen.getByRole('button', { name: 'Apply dates' }));
-  await waitFor(() => expect(accountContextCalls).toBe(2));
+  await waitFor(() => expect(consumptionCalls).toBe(2));
   await waitFor(() =>
     expect(screen.getByRole('button', { name: 'Refresh results' })).toBeEnabled(),
   );
 
+  expect(accountContextCalls).toBe(1);
+  expect(sessionsCalls).toBe(1);
   expect(tokenCalls).toBe(1);
   expect(holidayCalls).toBe(1);
 
   now = now.add({ hours: 1, seconds: 1 });
   await userEvent.click(screen.getByRole('button', { name: 'Refresh results' }));
-  await waitFor(() => expect(accountContextCalls).toBe(3));
+  await waitFor(() => expect(accountContextCalls).toBe(2));
   await waitFor(() =>
     expect(screen.getByRole('button', { name: 'Refresh results' })).toBeEnabled(),
   );
@@ -1144,7 +1210,7 @@ it('renders standard results while Home Mini telemetry is stalled, merges when r
   const ordinaryFetch = vi.mocked(fetch).getMockImplementation();
   if (!ordinaryFetch) throw new Error('Expected fetch fixture');
 
-  let releaseHomeMini: ((res: Response) => void) | null = null;
+  const releaseHomeMini: ((res: Response) => void)[] = [];
   let stalledSignal: AbortSignal | undefined;
   let stallNextHomeMini = true;
 
@@ -1157,7 +1223,7 @@ it('renders standard results while Home Mini telemetry is stalled, merges when r
     if (url === AUTH && body.includes('HomeMiniReadings') && stallNextHomeMini) {
       stalledSignal = init?.signal ?? undefined;
       return new Promise<Response>((resolve, reject) => {
-        releaseHomeMini = resolve;
+        releaseHomeMini.push(resolve);
         stalledSignal?.addEventListener('abort', () => reject(new Error('Aborted')), {
           once: true,
         });
@@ -1183,13 +1249,17 @@ it('renders standard results while Home Mini telemetry is stalled, merges when r
   expect(screen.getAllByRole('cell', { name: 'Checking…' }).length).toBeGreaterThan(0);
 
   stallNextHomeMini = false;
-  releaseHomeMini!(
-    response({
-      data: {
-        smartMeterTelemetry: [{ readAt: missingReading.interval_start, consumptionDelta: '100.5' }],
-      },
-    }),
-  );
+  for (const release of releaseHomeMini) {
+    release(
+      response({
+        data: {
+          smartMeterTelemetry: [
+            { readAt: missingReading.interval_start, consumptionDelta: '100.5' },
+          ],
+        },
+      }),
+    );
+  }
 
   await waitFor(() => expect(screen.queryByRole('status')).not.toBeInTheDocument());
   expect(screen.getAllByRole('button', { name: 'Provisional reading' }).length).toBeGreaterThan(0);

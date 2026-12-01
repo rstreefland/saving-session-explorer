@@ -4,7 +4,7 @@ import { AUTH, HttpError, KrakenAuthError, graphql } from './transport';
 
 z.config({ jitless: true });
 
-const TOKEN_TTL_MINUTES = 5;
+const TOKEN_TTL_MINUTES = 45;
 
 const tokenResponseSchema = z.object({
   obtainKrakenToken: z.object({
