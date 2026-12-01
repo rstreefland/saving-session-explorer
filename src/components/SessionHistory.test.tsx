@@ -519,3 +519,54 @@ it('distinguishes readings buttons for sessions on the same day on phones', () =
     screen.getByRole('button', { name: 'Readings for 5 Nov 2026, 7:00pm – 8:00pm' }),
   ).toBeInTheDocument();
 });
+
+it('omits provisional indicators when an estimate is unavailable across desktop and phone layouts', () => {
+  const media = Object.assign(new EventTarget(), { matches: false });
+  vi.stubGlobal(
+    'matchMedia',
+    vi.fn(() => media),
+  );
+
+  const powerDown = {
+    ...calculateAll(demoDataset())[3],
+    provisional: true,
+  };
+  const happyHourBase = calculateAll(demoDataset(true)).find(
+    (r) => r.session.eventType === 'WEEKEND_HAPPY_HOUR',
+  );
+  if (!happyHourBase) throw new Error('Expected Happy Hours session in demo dataset');
+  const happyHour = {
+    ...happyHourBase,
+    rewarded: null,
+    provisional: true,
+  };
+
+  const view = render(
+    <SessionHistory results={[powerDown]} type="TURN_DOWN" onTypeChange={vi.fn()} />,
+  );
+  expect(screen.getByRole('table', { name: 'Power down session history' })).toBeInTheDocument();
+  expect(screen.getByText('Awaiting readings')).toBeVisible();
+  expect(screen.queryByRole('button', { name: 'Provisional reading' })).not.toBeInTheDocument();
+
+  view.rerender(
+    <SessionHistory results={[happyHour]} type="WEEKEND_HAPPY_HOUR" onTypeChange={vi.fn()} />,
+  );
+  expect(screen.getByRole('table', { name: 'Happy Hours session history' })).toBeInTheDocument();
+  expect(screen.queryByRole('button', { name: 'Provisional reading' })).not.toBeInTheDocument();
+
+  act(() => {
+    media.matches = true;
+    media.dispatchEvent(new Event('change'));
+  });
+
+  view.rerender(<SessionHistory results={[powerDown]} type="TURN_DOWN" onTypeChange={vi.fn()} />);
+  expect(screen.getByRole('list', { name: 'Session results' })).toBeInTheDocument();
+  expect(screen.getByText('Awaiting readings')).toBeVisible();
+  expect(screen.queryByRole('button', { name: 'Provisional reading' })).not.toBeInTheDocument();
+
+  view.rerender(
+    <SessionHistory results={[happyHour]} type="WEEKEND_HAPPY_HOUR" onTypeChange={vi.fn()} />,
+  );
+  expect(screen.getByRole('list', { name: 'Session results' })).toBeInTheDocument();
+  expect(screen.queryByRole('button', { name: 'Provisional reading' })).not.toBeInTheDocument();
+});

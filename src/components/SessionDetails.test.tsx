@@ -556,3 +556,43 @@ it('switches detail tabs with the arrow keys and keeps the energy total visible'
   expect(screen.getByRole('tab', { name: 'Octopoints' })).toHaveFocus();
   expect(screen.getByRole('tabpanel', { name: 'Octopoints' })).toBeVisible();
 });
+
+it('hides provisional total icons when export readings are missing and explains Home Mini is import-only', () => {
+  const data = demoDataset();
+  const targetSession = data.sessions[1];
+  const sessionStart = milliseconds(targetSession.startAt);
+  const sessionEnd = milliseconds(targetSession.endAt);
+
+  data.exports = data.imports
+    .filter((reading) => {
+      const start = milliseconds(reading.interval_start);
+      return start < sessionStart || start >= sessionEnd;
+    })
+    .map((reading) => ({ ...reading, consumption: '0.1' }));
+
+  for (const reading of data.imports) {
+    const start = milliseconds(reading.interval_start);
+    if (start >= sessionStart && start < sessionEnd) reading.source = 'home-mini';
+  }
+
+  const result = calculateAll(data)[1];
+  const view = render(<SessionDetails result={result} />);
+
+  const total = screen.getByRole('group', { name: 'Session energy total' });
+  expect(total).toHaveTextContent('Total shifted for rewards•••');
+  expect(
+    within(total).queryByRole('button', { name: 'Provisional reading' }),
+  ).not.toBeInTheDocument();
+  expect(
+    screen.getByText(
+      'Export readings are missing or invalid. Home Mini provides import readings only, so Power down and Power up estimates still need standard export readings.',
+    ),
+  ).toBeVisible();
+
+  view.rerender(<SessionDetails result={{ ...result, provisional: true }} />);
+  expect(
+    within(screen.getByRole('group', { name: 'Session energy total' })).queryByRole('button', {
+      name: 'Provisional reading',
+    }),
+  ).not.toBeInTheDocument();
+});

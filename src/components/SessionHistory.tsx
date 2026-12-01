@@ -114,14 +114,18 @@ function MobileResults({
                         ) : (
                           state.label
                         )}
-                        {estimated && result.provisional && <ProvisionalIndicator />}
+                        {estimated && result.provisional && result.rewarded !== null && (
+                          <ProvisionalIndicator />
+                        )}
                       </span>
                     )}
                     <span className={happy ? 'mobile-energy mobile-energy-main' : 'mobile-energy'}>
                       {energy === null
                         ? PLACEHOLDER
                         : fixed(energy, 2) + (happy ? ' kWh used' : ' kWh shifted')}
-                      {happy && estimated && result.provisional && <ProvisionalIndicator />}
+                      {happy && estimated && result.provisional && result.rewarded !== null && (
+                        <ProvisionalIndicator />
+                      )}
                     </span>
                   </div>
                   {(!estimated || type === 'TURN_DOWN') && (
@@ -369,13 +373,17 @@ export function SessionHistory({
                                 {result.rewarded === null
                                   ? PLACEHOLDER
                                   : fixed(result.rewarded, 2) + ' kWh'}
-                                {result.provisional && <ProvisionalIndicator />}
+                                {result.provisional && result.rewarded !== null && (
+                                  <ProvisionalIndicator />
+                                )}
                               </span>
                             ) : (
                               <>
                                 <span className={'outcome-label outcome-' + outcome.tone}>
                                   {outcome.label}
-                                  {result.provisional && <ProvisionalIndicator />}
+                                  {result.provisional && result.rewarded !== null && (
+                                    <ProvisionalIndicator />
+                                  )}
                                 </span>
                                 <ShiftedEnergy value={result.rewarded} />
                               </>

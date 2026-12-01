@@ -400,6 +400,81 @@ it('marks Mini session and baseline inputs provisional, then clears the marker w
   });
 });
 
+it('does not mark an estimate provisional when missing linked export blocks Home Mini session readings', () => {
+  const data = demoDataset();
+  const targetSession = data.sessions[1];
+  const sessionStart = milliseconds(targetSession.startAt);
+  const sessionEnd = milliseconds(targetSession.endAt);
+
+  data.exports = data.imports
+    .filter((reading) => {
+      const start = milliseconds(reading.interval_start);
+      return start < sessionStart || start >= sessionEnd;
+    })
+    .map((reading) => ({ ...reading, consumption: '0.1' }));
+
+  for (const reading of data.imports) {
+    const start = milliseconds(reading.interval_start);
+    if (start >= sessionStart && start < sessionEnd) reading.source = 'home-mini';
+  }
+
+  const withMiniImportOnly = calculateAll(data)[1];
+
+  expect(withMiniImportOnly.rewarded).toBeNull();
+  expect(withMiniImportOnly.provisional).toBe(false);
+  expect(withMiniImportOnly.slots.map((slot) => slot.actualProvisional)).toEqual([false, false]);
+  expect(withMiniImportOnly.issues).toEqual([
+    '2 session half-hour reading(s) missing or invalid.',
+    'Export readings are missing or invalid. Home Mini provides import readings only, so Power down and Power up estimates still need standard export readings.',
+  ]);
+
+  for (const reading of data.imports) {
+    const start = milliseconds(reading.interval_start);
+    if (start >= sessionStart && start < sessionEnd) delete reading.source;
+  }
+
+  const withStandardImportOnly = calculateAll(data)[1];
+
+  expect(withStandardImportOnly.provisional).toBe(false);
+  expect(withStandardImportOnly.issues).toEqual([
+    '2 session half-hour reading(s) missing or invalid.',
+    'Export readings are missing or invalid. Power down and Power up estimates need both import and export readings.',
+  ]);
+
+  data.baselineIssues = ['exports'];
+  const withExportBlocker = calculateAll(data)[1];
+
+  expect(withExportBlocker.issues).toEqual([
+    'Linked export readings could not be loaded. Power down and Power up estimates are unavailable; Happy Hours use import readings only.',
+    '2 session half-hour reading(s) missing or invalid.',
+  ]);
+});
+
+it('keeps baseline reference provisional markers without marking an incomplete session estimate provisional', () => {
+  const data = demoDataset();
+  const before = calculateAll(data)[1];
+  const sessionStart = milliseconds(before.session.startAt);
+  const sessionEnd = milliseconds(before.session.endAt);
+  const baselineTarget = referenceTime(before.days[0], local(before.session.startAt).toPlainTime());
+
+  const baselineReading = data.imports.find(
+    (reading) => milliseconds(reading.interval_start) === baselineTarget,
+  );
+  if (!baselineReading) throw new Error('Expected baseline reading in demo dataset');
+  baselineReading.source = 'home-mini';
+  data.imports = data.imports.filter((reading) => {
+    const start = milliseconds(reading.interval_start);
+    return start < sessionStart || start >= sessionEnd;
+  });
+
+  const result = calculateAll(data)[1];
+
+  expect(result.rewarded).toBeNull();
+  expect(result.provisional).toBe(false);
+  expect(result.slots[0].references[0].provisional).toBe(true);
+  expect(referenceAverage(result.slots[0]).provisional).toBe(true);
+});
+
 describe('referenceAverage', () => {
   it('averages known reference readings with Decimal precision when some readings are missing', () => {
     const summary = referenceAverage({

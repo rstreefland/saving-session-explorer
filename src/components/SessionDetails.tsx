@@ -74,7 +74,7 @@ export function SessionDetails({
       <dl className="calculation-total" role="group" aria-label="Session energy total">
         <dt>
           Total shifted for rewards
-          {result.provisional && <ProvisionalIndicator />}
+          {result.provisional && result.rewarded !== null && <ProvisionalIndicator />}
         </dt>
         <dd>
           {number(result.rewarded)}

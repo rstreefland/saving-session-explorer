@@ -60,7 +60,7 @@ export interface Slot {
 }
 
 export interface Calculation {
-  /** True when session or baseline inputs include Home Mini telemetry. */
+  /** True when a complete estimate uses Home Mini telemetry in session or baseline inputs. */
   provisional?: boolean;
   session: Session;
   slots: Slot[];
